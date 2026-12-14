@@ -23,6 +23,9 @@ class Policy(LabelPolicy):
         self.cap = settings.get("lane_cap", 3)
         if type(self.cap) is not int or self.cap < 1:
             raise ValueError("ci-settings.json lane_cap must be a positive integer")
+        self.dispatch_pr_workflow = settings.get("dispatch_pr_workflow", True)
+        if type(self.dispatch_pr_workflow) is not bool:
+            raise ValueError("ci-settings.json dispatch_pr_workflow must be a boolean")
         self.state_path = None
         self.state = empty_state()
 

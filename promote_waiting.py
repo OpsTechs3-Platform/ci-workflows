@@ -235,12 +235,17 @@ class Writer:
     def ensure_run(self, number, *, after_write=False):
         entry = self.entries[str(number)]
         if (entry["id"] in self.checked or (not after_write and entry["phase"] in {"parking", "reserved"})
-                or (entry["phase"] == "draft" and entry["run_id"])):
+                or (entry["phase"] == "draft" and (entry["run_id"] or not self.policy.dispatch_pr_workflow))):
             return
         pr = self.github.pull(number)
         if (pr["state"] != "open" or pr["head"]["sha"] != entry["head"] or
                 pr["draft"] != (entry["phase"] in {"draft", "parking"})):
             raise ValueError("Head or readiness changed before dispatch")
+        if not self.policy.dispatch_pr_workflow:
+            self.checked.add(entry["id"])
+            if not pr["draft"] and WAITING in label_names(pr):
+                self.github.remove_label(number, WAITING)
+            return
         run = observed_run(self.github, self.policy, pr, entry)
         if run and entry["run_id"] and run["id"] < entry["run_id"]:
             raise ValueError("Actions read regressed")
@@ -278,7 +283,8 @@ class Writer:
 
     def park(self, number, lane):
         current = self.github.pull(number)
-        if (current["head"].get("repo") or {}).get("full_name") != self.github.repo:
+        if (self.policy.dispatch_pr_workflow and
+                (current["head"].get("repo") or {}).get("full_name") != self.github.repo):
             raise ValueError("Cannot park a fork without a dispatchable head")
         if WAITING not in label_names(current):
             self.github.add_label(number, WAITING)
@@ -306,7 +312,8 @@ class Writer:
 
     def promote(self, number):
         current = self.github.pull(number)
-        if (current["head"].get("repo") or {}).get("full_name") != self.github.repo:
+        if (self.policy.dispatch_pr_workflow and
+                (current["head"].get("repo") or {}).get("full_name") != self.github.repo):
             print(f"PR #{number} needs a same-repository branch for workflow dispatch")
             return
         lanes = self.policy.lanes_for_files(self.github.changed_files(number))

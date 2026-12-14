@@ -125,6 +125,8 @@ class HygieneTests(unittest.TestCase):
     def test_hygiene_workflow_separates_report_from_writes(self):
         workflow = (TOOLS / ".github/workflows/pr-hygiene.yml").read_text()
         report_job, scan = workflow.split("  conflicts:\n")
+        self.assertIn("github.event_name == 'pull_request'", report_job)
+        self.assertIn("github.event_name == 'pull_request_target'", report_job)
         self.assertIn("pull-requests: read", report_job)
         self.assertNotIn(": write", report_job)
         self.assertIn("pr_hygiene.py report", report_job)
@@ -133,6 +135,17 @@ class HygieneTests(unittest.TestCase):
         self.assertNotIn("pull_request.head", workflow)
         self.assertIn("workflow_call:", workflow)
         self.assertIn("github.event_name == 'schedule' || github.event_name == 'push'", scan)
+
+    def test_hygiene_report_workflow_is_pure_read_only_for_public_repos(self):
+        workflow = (TOOLS / ".github/workflows/pr-hygiene-report.yml").read_text()
+        self.assertIn("workflow_call:", workflow)
+        self.assertIn("github.event_name == 'pull_request'", workflow)
+        self.assertIn("github.event_name == 'pull_request_target'", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertIn("pull-requests: read", workflow)
+        self.assertNotIn(": write", workflow)
+        self.assertNotIn("pull_request.head", workflow)
+        self.assertIn("pr_hygiene.py report", workflow)
 
     def test_unknown_label_is_refused(self):
         with self.assertRaisesRegex(ValueError, "unknown labels"):

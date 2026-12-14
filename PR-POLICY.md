@@ -105,3 +105,26 @@ repository selects lanes and path globs in its `.github/ci-settings.json`.
   configured CI budget file, CI budget declarations fail.
   Process-label authorship remains indistinguishable for agents sharing
   one App identity.
+
+## Public repositories (no `pull_request_target`)
+
+Public repositories that avoid `pull_request_target` can adopt the policy with
+read-only PR reporting and default-branch/scheduled reconciliation:
+
+- Call `pr-hygiene-report.yml` on `pull_request` with `contents: read` and
+  `pull-requests: read` (never `pull_request_target`). The reusable workflow
+  requests no write permissions anywhere.
+- Call `pr-hygiene.yml` (`conflicts`) on `push` to the default branch and on
+  `schedule` with `contents: read` and `pull-requests: write`.
+- Call `lane-writer.yml` on `push` to the default branch, `schedule`, and
+  `workflow_dispatch` (never `pull_request_target`). Same-repository
+  `pull_request` triggers are also accepted when a caller opts in.
+- Set `"dispatch_pr_workflow": false` in `.github/ci-settings.json` when the
+  repository runs CI natively on `pull_request` and does not allow
+  `workflow_dispatch` on PR branches. The writer still reconciles labels,
+  parks overflow PRs, promotes waiting drafts and clears `lane-full` without
+  calling `gh workflow run`; without branch dispatch, parking and promotion
+  also apply cleanly to fork PRs (the writer runs only on base-repo code and
+  never checks out PR code).
+- `label-sync.yml` reads `ci-workflows`'s `labels.json` directly, so callers
+  do not need to maintain a duplicate `.github/labels.json`.
