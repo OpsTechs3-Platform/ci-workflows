@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 2
+    timeout-minutes: 3
     outputs:
       bundle: ${{ steps.policy.outputs.bundle }}
     steps:
