@@ -1,0 +1,65 @@
+name: Reconcile PR lanes
+
+on:
+  workflow_call:
+    inputs:
+      migration:
+        type: string
+        default: dry-run
+      rollout_pr:
+        type: number
+        default: 0
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-lane-writer-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  hygiene:
+    if: >-
+      github.event_name == 'pull_request_target' || github.event_name == 'schedule' ||
+      ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out caller policy from its default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          path: source
+          persist-credentials: false
+      - name: Check out this workflow's tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: ci-tools
+          persist-credentials: false
+      - name: Migrate or activate in the serialized writer
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MIGRATION: ${{ inputs.migration }}
+          ROLLOUT: ${{ inputs.rollout_pr }}
+        shell: bash
+        run: |
+          [[ "$MIGRATION" == dry-run || "$MIGRATION" == apply || "$MIGRATION" == activate ]]
+          python3 -B ci-tools/lane_migrate.py --repo-root source "--$MIGRATION" --rollout "$ROLLOUT"
+      - name: Reconcile lane labels, overflow and free slots
+        if: github.event_name != 'workflow_dispatch' || inputs.migration == 'activate'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$PR_NUMBER" ]]; then args+=(--target "$PR_NUMBER"); fi
+          python3 -B ci-tools/promote_waiting.py --repo-root source "${args[@]}"
