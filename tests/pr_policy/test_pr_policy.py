@@ -843,5 +843,26 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "waiting for a ready slot"):
             require_admitted(github, policy, 2)
 
+    def test_lane_state_cli_passes_repo_root_and_defaults_to_cwd(self):
+        import lane_state
+        env = {
+            "GITHUB_REPOSITORY": "acme/demo",
+            "PR_NUMBER": "42",
+            "PR_HEAD": "a" * 40,
+            "TRANSITION": "7",
+            "GITHUB_RUN_ID": "99",
+            "GITHUB_RUN_ATTEMPT": "2",
+        }
+        custom = self.repo / "policy-bundle"
+        with (patch.dict(os.environ, env, clear=False),
+              patch("lane_state.GitHub", return_value="gh-client") as gh_cls,
+              patch("lane_state.confirm_run") as confirm):
+            lane_state.main(["--repo-root", str(custom)])
+            gh_cls.assert_called_once_with("acme/demo")
+            confirm.assert_called_once_with("gh-client", custom, 42, "a" * 40, "7", 99, 2)
+            confirm.reset_mock()
+            lane_state.main([])
+            confirm.assert_called_once_with("gh-client", Path.cwd(), 42, "a" * 40, "7", 99, 2)
+
 if __name__ == "__main__":
     unittest.main()

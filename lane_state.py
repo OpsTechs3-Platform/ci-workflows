@@ -1,5 +1,6 @@
 """Reviewed migration evidence and the serialized writer's durable slot ledger."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -151,8 +152,15 @@ def confirm_run(github, root, number, head, transition_id, run_id, attempt):
             raise ValueError("Run does not belong to the latest ready transition")
 
 
-if __name__ == "__main__":
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    args = parser.parse_args(argv)
     env = os.environ
-    confirm_run(GitHub(env["GITHUB_REPOSITORY"]), Path(__file__).resolve().parents[1],
+    confirm_run(GitHub(env["GITHUB_REPOSITORY"]), args.repo_root,
                 int(env["PR_NUMBER"]), env["PR_HEAD"], env.get("TRANSITION", ""),
                 int(env["GITHUB_RUN_ID"]), int(env["GITHUB_RUN_ATTEMPT"]))
+
+
+if __name__ == "__main__":
+    main()
