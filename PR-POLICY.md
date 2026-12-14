@@ -123,6 +123,8 @@ read-only PR reporting and default-branch/scheduled reconciliation:
   repository runs CI natively on `pull_request` and does not allow
   `workflow_dispatch` on PR branches. The writer still reconciles labels,
   parks overflow PRs, promotes waiting drafts and clears `lane-full` without
-  calling `gh workflow run`.
+  calling `gh workflow run`; without branch dispatch, parking and promotion
+  also apply cleanly to fork PRs (the writer runs only on base-repo code and
+  never checks out PR code).
 - `label-sync.yml` reads `ci-workflows`'s `labels.json` directly, so callers
   do not need to maintain a duplicate `.github/labels.json`.

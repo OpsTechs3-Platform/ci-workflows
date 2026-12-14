@@ -235,7 +235,7 @@ class Writer:
     def ensure_run(self, number, *, after_write=False):
         entry = self.entries[str(number)]
         if (entry["id"] in self.checked or (not after_write and entry["phase"] in {"parking", "reserved"})
-                or (entry["phase"] == "draft" and entry["run_id"])):
+                or (entry["phase"] == "draft" and (entry["run_id"] or not self.policy.dispatch_pr_workflow))):
             return
         pr = self.github.pull(number)
         if (pr["state"] != "open" or pr["head"]["sha"] != entry["head"] or

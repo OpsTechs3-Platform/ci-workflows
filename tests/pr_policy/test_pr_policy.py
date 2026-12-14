@@ -719,6 +719,29 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(any(cmd[:3] == ["gh", "workflow", "run"] for cmd in github.commands))
         self.assertEqual(github.runs, [])
 
+    def test_dispatch_pr_workflow_false_promotes_parked_draft_after_new_push(self):
+        policy = policy_for_test(dispatch_pr_workflow=False)
+        github = FakeGitHub(*(pull(i, LANE) for i in range(1, 5)))
+        promote_with_mock_gh(github, policy)
+        self.assertTrue(github.pull(4)["draft"])
+        self.assertEqual(policy.state["entries"]["4"]["phase"], "draft")
+        self.assertIsNone(policy.state["entries"]["4"]["run_id"])
+
+        new_head = "f" * 40
+        github.open_pulls[4]["head"]["sha"] = new_head
+        promote_with_mock_gh(github, policy)
+        self.assertTrue(github.pull(4)["draft"])
+        self.assertEqual(label_names(github.pull(4)), {LANE, WAIT})
+
+        github.close(2)
+        promote_with_mock_gh(github, policy)
+        self.assertFalse(github.pull(4)["draft"])
+        self.assertEqual(policy.state["entries"]["4"]["phase"], "ready")
+        self.assertEqual(policy.state["entries"]["4"]["head"], new_head)
+        self.assertEqual(label_names(github.pull(4)), {LANE})
+        self.assertFalse(any(cmd[:3] == ["gh", "workflow", "run"] for cmd in github.commands))
+        self.assertEqual(github.runs, [])
+
     def test_every_lane_writer_shares_one_repository_group(self):
         directory = TOOLS / ".github/workflows"
         for filename in ("lane-writer.yml", "promote.yml"):
@@ -729,8 +752,13 @@ class PolicyTests(unittest.TestCase):
             self.assertIn("actions: write", source)
             self.assertIn("promote_waiting.py", source)
             self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", source)
-            self.assertNotIn("github.event.pull_request.head.sha", source)
-            self.assertNotIn("github.event.pull_request.head.ref", source)
+            head_refs = re.findall(r"github\.event\.pull_request\.head[A-Za-z0-9_.]*", source)
+            self.assertTrue(head_refs)
+            self.assertEqual(set(head_refs), {"github.event.pull_request.head.repo.full_name"})
+            for block in source.split("steps:\n")[1:]:
+                step_body = re.split(r"\n  \S", block, maxsplit=1)[0]
+                self.assertTrue(step_body.strip())
+                self.assertNotIn("github.event.pull_request.head", step_body)
 
 
 class MigrationTests(unittest.TestCase):
