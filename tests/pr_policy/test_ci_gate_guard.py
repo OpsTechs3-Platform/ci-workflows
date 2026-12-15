@@ -501,8 +501,6 @@ class JobLimitTests(unittest.TestCase):
 class WorkflowTests(unittest.TestCase):
     def test_pr_and_dispatch_share_the_required_gate(self):
         ci = (SCRIPTS.parent / "workflows/ci.yml").read_text()
-        self.assertIn("types: [opened, synchronize, reopened, edited]", ci)
-        self.assertNotIn("ready_for_review", ci)
         self.assertNotIn("  push:", ci)
         self.assertIn("  workflow_dispatch:", ci)
         self.assertIn("group: ci-pr-${{ inputs.pr || github.event.pull_request.number }}", ci)
@@ -512,6 +510,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("exit 0", ci)
         self.assertIn("critical-review.py?ref=$POLICY_BASE", ci)
         self.assertIn('verify_ci_gate.py" --root . --base-timings .base-gate/.github/ci-timings.json', ci)
+
+    def test_label_changes_start_a_fresh_pr_run(self):
+        # A review label toggle must start a new PR run that re-reads the verdict. A ready or draft
+        # transition changes no tested input, so it must not start a duplicate run.
+        ci = (SCRIPTS.parent / "workflows/ci.yml").read_text()
+        self.assertIn("  pull_request:\n    types: [opened, synchronize, reopened, edited, labeled, unlabeled]\n", ci)
+        self.assertNotIn("ready_for_review", ci)
+        self.assertNotIn("converted_to_draft", ci)
 
     def test_main_guard_coalesces_and_runs_only_smoke_checks(self):
         guard = (SCRIPTS.parent / "workflows/main-fast.yml").read_text()
