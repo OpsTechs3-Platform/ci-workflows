@@ -1,6 +1,8 @@
 """Check a pull request's title and body against .github/pull_request_template.md.
 
-Standard library only; reads the GitHub Actions event file, so it makes no API calls.
+Use ``--event`` for a GitHub Actions event file or supply both ``--title`` and ``--body-file``
+locally. Explicit arguments override the corresponding event fields. The checker uses only the
+standard library and makes no API calls.
 
 Title: one line, at most 70 characters, no WIP or DRAFT marker anywhere, no YYYY-MM-DD dates and no
 scope prefix (``feat:``, ``ci(gate):``, ``[ci]``) unless it is listed in ALLOWED_TITLE_PREFIXES.
