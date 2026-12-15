@@ -1,0 +1,32 @@
+name: Refresh critical review
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/critical-paths.json
+      - .github/critical-review.py
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  refresh-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      pull-requests: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Dispatch fresh CI for ready heads with stale policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -B .github/policy-reeval.py

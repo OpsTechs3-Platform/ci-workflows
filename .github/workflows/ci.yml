@@ -1,8 +1,20 @@
 name: CI
+run-name: ${{ inputs.pr && format('Refresh PR {0} transition {1}', inputs.pr, inputs.transition) || github.event.pull_request && format('PR {0} base {1} | {2}', github.event.pull_request.number, github.event.pull_request.base.sha, github.event.pull_request.title) || 'CI' }}
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+  workflow_dispatch:
+    inputs:
+      pr:
+        type: string
+        required: true
+      head:
+        type: string
+        required: true
+      transition:
+        type: string
+        required: true
   push:
     branches: [main]
 
@@ -10,32 +22,100 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: ci-${{ inputs.pr && format('pr-{0}', inputs.pr) || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   ci-gate:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.pr && format('refs/pull/{0}/merge', inputs.pr) || github.sha }}
+          fetch-depth: 2
           persist-credentials: false
+      - name: Identify the tested PR and both merge parents
+        id: merge
+        if: github.event_name != 'push'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ inputs.pr || github.event.pull_request.number }}
+          EXPECTED_HEAD: ${{ inputs.head || github.event.pull_request.head.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]
+          test "$(git rev-parse HEAD^2)" = "$EXPECTED_HEAD"
+          base=$(git rev-parse HEAD^1)
+          event=$GITHUB_EVENT_PATH
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$GITHUB_REF" = "refs/pull/$PR_NUMBER/merge"
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            test "$EXPECTED_HEAD" = "$GITHUB_SHA"
+            event="$RUNNER_TEMP/pr-event.json"
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
+              jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" '
+                select(.state == "open" and .draft == false and .head.sha == $sha and
+                  .head.repo.full_name == $repo and ("refs/heads/" + .head.ref) == $ref)
+                | {pull_request: .}' > "$event"
+          fi
+          jq -e --arg base "$base" --argjson number "$PR_NUMBER" '
+            .pull_request.number == $number and .pull_request.base.sha == $base' "$event" >/dev/null
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "event=$event" >> "$GITHUB_OUTPUT"
+          echo "number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
       # The gate scripts also run from the PR's base commit, so a PR is checked under the rules it
       # would replace as well as the rules it proposes. The base commit's timing measurement caps
       # every job limit, so a PR cannot raise a limit with numbers it supplies itself.
       - name: Check out base gate scripts and timings
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ steps.merge.outputs.base }}
           path: .base-gate
           sparse-checkout: |
             /.github/scripts/
             /.github/ci-timings.json
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      # Read the verdict before executing any PR scripts. Keep running the
+      # remaining checks on a missing GO so the reviewer can see their results.
+      - name: Require the critical-path review verdict
+        if: github.event_name != 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVIEW_BASE: ${{ steps.merge.outputs.base }}
+          EVENT: ${{ steps.merge.outputs.event }}
+          PR_NUMBER: ${{ steps.merge.outputs.number }}
+        run: |
+          branch=$(jq -er '.pull_request.base.ref' "$EVENT")
+          git check-ref-format "refs/heads/$branch"
+          encoded=$(jq -rn --arg ref "$branch" '$ref | split("/") | map(@uri) | join("/")')
+          POLICY_BASE=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$encoded" |
+            jq -er --arg ref "refs/heads/$branch" 'select(.ref == $ref and .object.type == "commit") | .object.sha')
+          [[ "$POLICY_BASE" =~ ^[0-9a-f]{40}$ ]]
+          # Only this adoption branch on the last pre-policy main uses manual review.
+          if [[ "$POLICY_BASE" == 646715be2b9198c7e5e40c24317ff3e5941aafac && "$REVIEW_BASE" == "$POLICY_BASE" &&
+                "$branch" == main && "$GITHUB_EVENT_NAME" == pull_request ]] &&
+              jq -e --arg repo "$GITHUB_REPOSITORY" '
+                .pull_request.head.repo.full_name == $repo and .pull_request.head.ref == "t3/adopt-verdict-gate"' "$EVENT" >/dev/null; then
+            echo "::notice::Initial adoption requires an independent GO at this exact head before merge."
+            exit 0
+          fi
+          script=$(mktemp "$RUNNER_TEMP/review.XXXXXX")
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            "repos/$GITHUB_REPOSITORY/contents/.github/critical-review.py?ref=$POLICY_BASE" > "$script"
+          test -s "$script"
+          export POLICY_BASE
+          env GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$EVENT" GITHUB_REF="refs/pull/$PR_NUMBER/merge" \
+            python3 -I -B "$script"
       - name: Check Python syntax
+        if: ${{ !cancelled() }}
         run: |
           python3 -I -B - <<'PY'
           import os
@@ -48,21 +128,24 @@ jobs:
                   compile(path.read_bytes(), str(path), "exec")
           PY
       - name: Check PR format
-        if: github.event_name == 'pull_request'
+        if: ${{ !cancelled() && github.event_name != 'push' }}
+        env:
+          EVENT: ${{ steps.merge.outputs.event }}
         run: |
           for dir in .base-gate/.github/scripts .github/scripts; do
             if [ -f "$dir/pr_format_check.py" ]; then
               echo "::group::PR format check from $dir"
-              python3 -I -B "$dir/pr_format_check.py" --event "$GITHUB_EVENT_PATH"
+              python3 -I -B "$dir/pr_format_check.py" --event "$EVENT"
               echo "::endgroup::"
             else
               echo "::notice::$dir has no pr_format_check.py (first PR that adds it)"
             fi
           done
       - name: Verify and run every unit test
+        if: ${{ !cancelled() }}
         run: |
           base_timings=()
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          if [ "$GITHUB_EVENT_NAME" != push ]; then
             # A missing file means the base has no measurement yet; the verifier then uses the PR's.
             base_timings=(--base-timings .base-gate/.github/ci-timings.json)
           fi
@@ -71,7 +154,7 @@ jobs:
               echo "::group::Test gate from $dir"
               python3 -I -B "$dir/verify_ci_gate.py" --root . "${base_timings[@]}"
               echo "::endgroup::"
-            elif [ "$dir" = .base-gate/.github/scripts ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            elif [ "$dir" = .base-gate/.github/scripts ] && [ "$GITHUB_EVENT_NAME" != push ]; then
               echo "::notice::Base commit has no verify_ci_gate.py (first PR that adds it)"
             elif [ "$dir" = .github/scripts ]; then
               echo "::error::.github/scripts/verify_ci_gate.py is missing"
