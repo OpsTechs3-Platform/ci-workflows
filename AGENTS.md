@@ -22,8 +22,11 @@ Reusable GitHub Actions workflows and the stdlib Python tools they run: preset l
 
 No setup, build or dependencies: Python 3 standard library only.
 
-- Full test suite (`ci-gate` runs it after compiling every tracked Python file): `python3 -I -B -m unittest discover -s tests/pr_policy -p "test_*.py"`
+- Full gate as `ci-gate` runs it (discovers, runs and reconciles every test; see [Delivery](DELIVERY.md#ci-gate-enforcement)): `python3 -I -B .github/scripts/verify_ci_gate.py --root .`
+- Full test suite: `python3 -I -B -m unittest discover -s tests/pr_policy -p "test_*.py"`
 - One test file: `python3 -I -B -m unittest discover -s tests/pr_policy -p test_hygiene.py`
+- PR format: `python3 -I -B .github/scripts/pr_format_check.py --title "<title>" --body-file <file>`
+- New test files must be tracked (`git add`) before the gate counts them; an untracked test file fails it.
 
 ## Coding rules
 
@@ -36,7 +39,7 @@ No setup, build or dependencies: Python 3 standard library only.
 
 ## Critical paths
 
-A change is critical when it touches `.github/workflows/`, the root Python tools or `labels.json` (they run as CI and release gates in caller repositories); when it deletes, skips or weakens a test; or when it makes previously private material public. A critical change gets one independent review at the exact head and merges only with that review and a green `ci-gate`. Any other change (for example docs, added tests or refactors) merges on a green `ci-gate` with no review.
+A change is critical when it touches `.github/workflows/`, `.github/scripts/`, `.github/ci-timings.json`, `.github/pull_request_template.md`, the root Python tools or `labels.json` (they run as CI and release gates here or in caller repositories); when it deletes, skips or weakens a test; or when it makes previously private material public. A critical change gets one independent review at the exact head and merges only with that review and a green `ci-gate`. Any other change (for example docs, added tests or refactors) merges on a green `ci-gate` with no review.
 
 ## Data safety and privacy
 
