@@ -1,0 +1,12 @@
+{
+  "measured_at": "2026-12-15",
+  "workflow": ".github/workflows/ci.yml",
+  "runs": 6,
+  "first_run": 49362285501,
+  "last_run": 49531134789,
+  "jobs": {
+    "ci-gate": {
+      "p95_minutes": 0.12
+    }
+  }
+}

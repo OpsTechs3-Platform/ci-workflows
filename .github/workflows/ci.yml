@@ -2,6 +2,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 
@@ -15,10 +16,24 @@ concurrency:
 jobs:
   ci-gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+      # The gate scripts also run from the PR's base commit, so a PR is checked under the rules it
+      # would replace as well as the rules it proposes. The base commit's timing measurement caps
+      # every job limit, so a PR cannot raise a limit with numbers it supplies itself.
+      - name: Check out base gate scripts and timings
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .base-gate
+          sparse-checkout: |
+            /.github/scripts/
+            /.github/ci-timings.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check Python syntax
         run: |
@@ -32,5 +47,34 @@ jobs:
                   path = Path(os.fsdecode(name))
                   compile(path.read_bytes(), str(path), "exec")
           PY
-      - name: Run PR policy unit tests
-        run: python3 -I -B -m unittest discover -s tests/pr_policy -v
+      - name: Check PR format
+        if: github.event_name == 'pull_request'
+        run: |
+          for dir in .base-gate/.github/scripts .github/scripts; do
+            if [ -f "$dir/pr_format_check.py" ]; then
+              echo "::group::PR format check from $dir"
+              python3 -I -B "$dir/pr_format_check.py" --event "$GITHUB_EVENT_PATH"
+              echo "::endgroup::"
+            else
+              echo "::notice::$dir has no pr_format_check.py (first PR that adds it)"
+            fi
+          done
+      - name: Verify and run every unit test
+        run: |
+          base_timings=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # A missing file means the base has no measurement yet; the verifier then uses the PR's.
+            base_timings=(--base-timings .base-gate/.github/ci-timings.json)
+          fi
+          for dir in .base-gate/.github/scripts .github/scripts; do
+            if [ -f "$dir/verify_ci_gate.py" ]; then
+              echo "::group::Test gate from $dir"
+              python3 -I -B "$dir/verify_ci_gate.py" --root . "${base_timings[@]}"
+              echo "::endgroup::"
+            elif [ "$dir" = .base-gate/.github/scripts ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              echo "::notice::Base commit has no verify_ci_gate.py (first PR that adds it)"
+            elif [ "$dir" = .github/scripts ]; then
+              echo "::error::.github/scripts/verify_ci_gate.py is missing"
+              exit 1
+            fi
+          done
