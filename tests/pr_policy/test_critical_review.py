@@ -136,6 +136,20 @@ class CriticalReview(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.check()
 
+    def test_closed_pr_is_not_a_valid_snapshot(self):
+        with patch.object(review, "github", return_value={**pr(), "state": "closed"}), \
+                self.assertRaisesRegex(ValueError, "no complete changed-file snapshot"):
+            review.pr_snapshot("pulls/7", 7)
+
+    def test_missing_policy_on_tested_base_rejects_current_go(self):
+        self.policy = self.tip = LIVE
+        self.comments = [[verdict()]]
+        for path in self.live_files:
+            self.policy_files = self.live_files.copy()
+            del self.policy_files[path]
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Incomplete critical review"):
+                self.check()
+
     def test_stale_policy_or_checker_rejects_even_current_go(self):
         self.policy = self.tip = LIVE
         self.comments = [[verdict()]]
@@ -153,7 +167,16 @@ class CriticalReview(unittest.TestCase):
 
 
 class PolicyRefresh(unittest.TestCase):
-    def test_dispatch_only_stale_ready_heads(self):
+    def test_dispatch_stale_draft_without_waiting_for_ready(self):
+        draft = {**pr(), "draft": True}
+        with patch.object(refresh, "pages", side_effect=[[[draft]], []]), \
+                patch("subprocess.run") as dispatch:
+            refresh.refresh(REPO, "ci.yml", LIVE)
+        dispatch.assert_called_once()
+        self.assertIn("pr=7", dispatch.call_args.args[0])
+        self.assertIn(f"transition=policy-{LIVE}", dispatch.call_args.args[0])
+
+    def test_dispatch_only_stale_open_heads(self):
         def runs(title):
             return [{"workflow_runs": [{
                 "head_sha": HEAD, "head_branch": "topic", "event": "pull_request",
@@ -161,6 +184,7 @@ class PolicyRefresh(unittest.TestCase):
             }]}]
 
         pages = [[[{**pr(6), "draft": True}], [pr(), pr(8)]],
+                 runs(f"PR 6 base {LIVE} | Current draft"),
                  runs(f"PR 7 base {OLD} | Old"), runs(f"PR 8 base {LIVE} | Current")]
         with patch.object(refresh, "pages", side_effect=pages), patch("subprocess.run") as dispatch:
             refresh.refresh(REPO, "ci.yml", LIVE)

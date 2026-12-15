@@ -1,0 +1,27 @@
+name: Main fast guard
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main-fast
+  cancel-in-progress: true
+
+jobs:
+  main-fast:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Python syntax
+        run: python3 -I -B .github/scripts/check_syntax.py
+      - name: Smoke test critical review and policy refresh
+        run: |
+          test -s tests/pr_policy/test_critical_review.py
+          python3 -I -B -m unittest discover -s tests/pr_policy -p test_critical_review.py

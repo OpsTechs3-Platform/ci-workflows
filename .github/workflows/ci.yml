@@ -3,7 +3,7 @@ run-name: ${{ inputs.pr && format('Refresh PR {0} transition {1}', inputs.pr, in
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review]
+    types: [opened, synchronize, reopened, edited]
   workflow_dispatch:
     inputs:
       pr:
@@ -15,18 +15,17 @@ on:
       transition:
         type: string
         required: true
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ inputs.pr && format('pr-{0}', inputs.pr) || github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: ci-pr-${{ inputs.pr || github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   ci-gate:
+    if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -40,10 +39,10 @@ jobs:
           persist-credentials: false
       - name: Identify the tested PR and both merge parents
         id: merge
-        if: github.event_name != 'push'
         shell: bash
         env:
           PR_NUMBER: ${{ inputs.pr || github.event.pull_request.number }}
+          TRANSITION: ${{ inputs.transition }}
           EXPECTED_HEAD: ${{ inputs.head || github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -58,9 +57,10 @@ jobs:
             test "$EXPECTED_HEAD" = "$GITHUB_SHA"
             event="$RUNNER_TEMP/pr-event.json"
             gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
-              jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" '
-                select(.state == "open" and .draft == false and .head.sha == $sha and
+              jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" --arg transition "$TRANSITION" '
+                select(.state == "open" and .head.sha == $sha and
                   .head.repo.full_name == $repo and ("refs/heads/" + .head.ref) == $ref)
+                | select(.draft == false or (.draft == true and ($transition | test("^policy-[0-9a-f]{40}$"))))
                 | {pull_request: .}' > "$event"
           fi
           jq -e --arg base "$base" --argjson number "$PR_NUMBER" '
@@ -72,7 +72,6 @@ jobs:
       # would replace as well as the rules it proposes. The base commit's timing measurement caps
       # every job limit, so a PR cannot raise a limit with numbers it supplies itself.
       - name: Check out base gate scripts and timings
-        if: github.event_name != 'push'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.merge.outputs.base }}
@@ -85,7 +84,6 @@ jobs:
       # Read the verdict before executing any PR scripts. Keep running the
       # remaining checks on a missing GO so the reviewer can see their results.
       - name: Require the critical-path review verdict
-        if: github.event_name != 'push'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,14 +97,6 @@ jobs:
           POLICY_BASE=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$encoded" |
             jq -er --arg ref "refs/heads/$branch" 'select(.ref == $ref and .object.type == "commit") | .object.sha')
           [[ "$POLICY_BASE" =~ ^[0-9a-f]{40}$ ]]
-          # Only this adoption branch on the last pre-policy main uses manual review.
-          if [[ "$POLICY_BASE" == 646715be2b9198c7e5e40c24317ff3e5941aafac && "$REVIEW_BASE" == "$POLICY_BASE" &&
-                "$branch" == main && "$GITHUB_EVENT_NAME" == pull_request ]] &&
-              jq -e --arg repo "$GITHUB_REPOSITORY" '
-                .pull_request.head.repo.full_name == $repo and .pull_request.head.ref == "t3/adopt-verdict-gate"' "$EVENT" >/dev/null; then
-            echo "::notice::Initial adoption requires an independent GO at this exact head before merge."
-            exit 0
-          fi
           script=$(mktemp "$RUNNER_TEMP/review.XXXXXX")
           gh api -H 'Accept: application/vnd.github.raw+json' \
             "repos/$GITHUB_REPOSITORY/contents/.github/critical-review.py?ref=$POLICY_BASE" > "$script"
@@ -116,48 +106,26 @@ jobs:
             python3 -I -B "$script"
       - name: Check Python syntax
         if: ${{ !cancelled() }}
-        run: |
-          python3 -I -B - <<'PY'
-          import os
-          import subprocess
-          from pathlib import Path
-
-          for name in subprocess.check_output(["git", "ls-files", "-z", "--", "*.py"]).split(b"\0"):
-              if name:
-                  path = Path(os.fsdecode(name))
-                  compile(path.read_bytes(), str(path), "exec")
-          PY
+        run: python3 -I -B .github/scripts/check_syntax.py
       - name: Check PR format
-        if: ${{ !cancelled() && github.event_name != 'push' }}
+        if: ${{ !cancelled() }}
         env:
           EVENT: ${{ steps.merge.outputs.event }}
         run: |
           for dir in .base-gate/.github/scripts .github/scripts; do
-            if [ -f "$dir/pr_format_check.py" ]; then
-              echo "::group::PR format check from $dir"
-              python3 -I -B "$dir/pr_format_check.py" --event "$EVENT"
-              echo "::endgroup::"
-            else
-              echo "::notice::$dir has no pr_format_check.py (first PR that adds it)"
-            fi
+            echo "::group::PR format check from $dir"
+            python3 -I -B "$dir/pr_format_check.py" --event "$EVENT"
+            echo "::endgroup::"
           done
       - name: Verify and run every unit test
         if: ${{ !cancelled() }}
         run: |
-          base_timings=()
-          if [ "$GITHUB_EVENT_NAME" != push ]; then
-            # A missing file means the base has no measurement yet; the verifier then uses the PR's.
-            base_timings=(--base-timings .base-gate/.github/ci-timings.json)
-          fi
+          test -s .base-gate/.github/ci-timings.json
           for dir in .base-gate/.github/scripts .github/scripts; do
-            if [ -f "$dir/verify_ci_gate.py" ]; then
-              echo "::group::Test gate from $dir"
-              python3 -I -B "$dir/verify_ci_gate.py" --root . "${base_timings[@]}"
-              echo "::endgroup::"
-            elif [ "$dir" = .base-gate/.github/scripts ] && [ "$GITHUB_EVENT_NAME" != push ]; then
-              echo "::notice::Base commit has no verify_ci_gate.py (first PR that adds it)"
-            elif [ "$dir" = .github/scripts ]; then
-              echo "::error::.github/scripts/verify_ci_gate.py is missing"
-              exit 1
-            fi
+            echo "::group::Test gate from $dir"
+            python3 -I -B "$dir/verify_ci_gate.py" --root . --base-timings .base-gate/.github/ci-timings.json
+            echo "::endgroup::"
           done
+      - name: Reject interrupted checks
+        if: ${{ cancelled() }}
+        run: exit 1

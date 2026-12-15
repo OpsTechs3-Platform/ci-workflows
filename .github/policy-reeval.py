@@ -1,4 +1,4 @@
-"""Request a new tested merge for each ready head lacking current policy evidence."""
+"""Request a new tested merge for each open head lacking current policy evidence."""
 
 import json
 import os
@@ -39,7 +39,7 @@ def refresh(repo, workflow, policy):
     # logic. Every stale head needs evaluation, even without a new glob match.
     for page in pages(f"repos/{repo}/pulls?state=open&base=main&per_page=100"):
         for pr in page:
-            if pr["state"] != "open" or pr["draft"] or pr["base"]["ref"] != "main":
+            if pr["state"] != "open" or pr["base"]["ref"] != "main":
                 continue
             number, head = pr["number"], pr["head"]
             try:
