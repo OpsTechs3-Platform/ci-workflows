@@ -490,7 +490,7 @@ def workflow_timeouts(text):
     Only the block style this repository uses is accepted: job ids at two spaces, job keys at four.
     Anything else under ``jobs:`` fails closed rather than letting a job escape its limit.
     """
-    jobs, errors, current, in_jobs = {}, [], None, False
+    jobs, errors, current, in_jobs, seen = {}, [], None, False, set()
     for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
@@ -518,14 +518,24 @@ def workflow_timeouts(text):
             if current in jobs:
                 errors.append(f"line {number}: job {current} is declared twice")
             jobs[current] = None
+            seen = set()
         elif indent < 4 or current is None:
             errors.append(f"line {number}: unsupported YAML under jobs: {line.strip()!r}")
-        elif indent == 4 and re.match(r"\s*[\"']?timeout-minutes[\"']?\s*:", line):
-            match = re.fullmatch(r"    timeout-minutes:\s*([0-9]+)\s*(#.*)?", line)
-            if match:
-                jobs[current] = int(match.group(1))
-            else:
-                jobs[current] = line.split(":", 1)[1].split("#", 1)[0].strip()
+        elif indent == 4:
+            # Job keys must be plain names; explicit (?), quoted, flow or sequence keys fail closed.
+            key = re.fullmatch(r"    ([A-Za-z0-9_-]+):(?:\s.*)?", line)
+            if not key:
+                errors.append(f"line {number}: unsupported job key syntax {line.strip()!r} in job {current}")
+                continue
+            if key.group(1) in seen:
+                errors.append(f"line {number}: job {current} declares {key.group(1)} twice")
+            seen.add(key.group(1))
+            if key.group(1) == "timeout-minutes":
+                match = re.fullmatch(r"    timeout-minutes:\s*([0-9]+)\s*(#.*)?", line)
+                if match:
+                    jobs[current] = int(match.group(1))
+                else:
+                    jobs[current] = line.split(":", 1)[1].split("#", 1)[0].strip()
     return jobs, errors
 
 
@@ -584,7 +594,7 @@ def job_limit_errors(root, today, base_timings=None):
         age = (today - data["measured_at"]).days
         errors.append(f"{TIMINGS_PATH}: measured_at {data['measured_at']} is {age} days old "
                       f"(allowed 0..{TIMINGS_MAX_AGE_DAYS}); re-measure from recent first-attempt PR runs")
-    caps = {}
+    caps = None  # None: no base measurement (push to main, or the first PR that adds one)
     if base_timings is not None and Path(base_timings).exists():
         base, base_errors = load_timings(base_timings)
         if base is None:
@@ -609,8 +619,11 @@ def job_limit_errors(root, today, base_timings=None):
         elif timeout > own[job]:
             errors.append(f"{job}: timeout-minutes {timeout} exceeds max(3, ceil("
                           f"{data['jobs'][job]['p95_minutes']} x 1.5)) = {own[job]}")
-        elif job in caps and timeout > caps[job]:
-            errors.append(f"{job}: timeout-minutes {timeout} exceeds the base measurement's limit {caps[job]}; "
+        elif caps is not None and timeout > caps.get(job, 3):
+            # A job the base never measured (new or renamed) gets the 3-minute floor, never a
+            # limit derived from numbers the PR supplies itself.
+            source = "the base measurement's limit" if job in caps else "the floor for a job the base never measured"
+            errors.append(f"{job}: timeout-minutes {timeout} exceeds {caps.get(job, 3)} ({source}); "
                           "a limit is raised only after a reviewed re-measurement is on the base branch")
     for job in sorted(set(own) - set(timeouts)):
         errors.append(f"{TIMINGS_PATH}: job {job} is not in {data['workflow']}")

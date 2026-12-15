@@ -441,6 +441,34 @@ class JobLimitTests(unittest.TestCase):
                 self.assertTrue(has(self.limits(self.timings(), workflow), ".github/workflows/ci.yml: line"),
                                 self.limits(self.timings(), workflow))
 
+    def test_duplicate_and_non_simple_job_keys_fail_closed(self):
+        duplicate = self.WORKFLOW.replace("    timeout-minutes: 3\n", "    timeout-minutes: 90\n    timeout-minutes: 3\n")
+        self.assertIn(".github/workflows/ci.yml: line 7: job ci-gate declares timeout-minutes twice",
+                      self.limits(self.timings(), duplicate))
+        twice = self.WORKFLOW.replace("    steps: []\n", "    steps: []\n    runs-on: y\n")
+        self.assertTrue(has(self.limits(self.timings(), twice), "declares runs-on twice"))
+        cases = {
+            "explicit": "    ? timeout-minutes\n    : 90\n",
+            "quoted": '    "timeout-minutes": 90\n',
+            "flow": "    {timeout-minutes: 90}\n",
+            "sequence": "    - timeout-minutes: 90\n",
+        }
+        for name, extra in cases.items():
+            with self.subTest(case=name):
+                errors = self.limits(self.timings(), self.WORKFLOW + extra)
+                self.assertTrue(has(errors, "unsupported job key syntax", "in job ci-gate"), errors)
+
+    def test_renamed_or_new_job_cannot_take_a_pr_supplied_limit(self):
+        renamed = self.timings(jobs={"gate": {"p95_minutes": 60}}, last_run=5)
+        workflow = self.WORKFLOW.replace("  ci-gate:", "  gate:").replace("timeout-minutes: 3", "timeout-minutes: 90")
+        self.assertEqual(self.limits(renamed, workflow, base=self.timings()), [
+            "gate: timeout-minutes 90 exceeds 3 (the floor for a job the base never measured); "
+            "a limit is raised only after a reviewed re-measurement is on the base branch"])
+        added = self.timings(jobs={"ci-gate": {"p95_minutes": 0.12}, "lint": {"p95_minutes": 0.1}})
+        fast = self.WORKFLOW + "  lint:\n    runs-on: x\n    timeout-minutes: 3\n"
+        self.assertEqual(self.limits(added, fast, base=self.timings()), [])
+        self.assertEqual(self.limits(renamed, workflow, base="missing"), [])  # first measurement: no base cap
+
     def test_parser_reads_commented_and_nested_timeouts(self):
         text = ("jobs:\n  a: # first\n    timeout-minutes: 3 # floor\n    steps:\n      - run: x\n"
                 "        timeout-minutes: 99\n  b:\n    runs-on: x\n")
@@ -450,7 +478,7 @@ class JobLimitTests(unittest.TestCase):
         raised = self.timings(jobs={"ci-gate": {"p95_minutes": 3}}, last_run=5)
         workflow = self.WORKFLOW.replace("timeout-minutes: 3", "timeout-minutes: 5")
         errors = self.limits(raised, workflow, base=self.timings())
-        self.assertEqual(errors, ["ci-gate: timeout-minutes 5 exceeds the base measurement's limit 3; "
+        self.assertEqual(errors, ["ci-gate: timeout-minutes 5 exceeds 3 (the base measurement's limit); "
                                   "a limit is raised only after a reviewed re-measurement is on the base branch"])
         self.assertEqual(self.limits(raised, workflow), [])  # head-only (push) run uses the merged file
 

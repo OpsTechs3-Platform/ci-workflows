@@ -21,7 +21,7 @@ This repository ships reusable workflows and their Python tools; it builds no ar
 - **Skips and filters.** Skip and expected-failure markers (static scan, import aliases resolved) and runtime skips fail unless the test ID is in `ALLOWED_SKIPS` in the verifier, with a reason. The list is empty. Any module-level `load_tests` (function, assignment or import) and star imports fail the static scan, and a module that has `load_tests` after import fails before its tests are loaded.
 - **Isolate.** `time.sleep` and `asyncio.sleep` calls fail the static scan, aliases included. At runtime, during import and tests, `time.sleep` and `asyncio.sleep` from repository code, outbound IPv4/IPv6 `connect`, `connect_ex` and `sendto`, `socket.create_connection` and `socket.getaddrinfo` raise and are recorded, so a test that swallows the error still fails.
 - **Bound.** Each file is imported afresh and its import is timed; its run is timed from the first test to module teardown. The two intervals are summed, and a total above 30 s fails (exactly 30.0 s passes). A 60 s hang guard covers the import and, separately, the run, and names the file; the job limit above bounds the whole run.
-- **Job limits.** Every job in the measured workflow must have an entry in `.github/ci-timings.json` and a `timeout-minutes` within the formula above, and on PRs within the base commit's measurement too. A stale base measurement passes only when the PR adds a newer sample. The workflow parser accepts only block-style jobs (ids at two spaces, keys at four, comments allowed); any other syntax under `jobs:` fails.
+- **Job limits.** Every job in the measured workflow must have an entry in `.github/ci-timings.json` and a `timeout-minutes` within the formula above, and on PRs within the base commit's measurement too; a job the base never measured (new or renamed) gets the 3-minute floor. A stale base measurement passes only when the PR adds a newer sample. The workflow parser accepts only block-style jobs (ids at two spaces, plain keys at four, comments allowed); duplicate jobs or job keys and any other syntax under `jobs:` fail.
 - **Proof.** [`tests/pr_policy/test_ci_gate_guard.py`](tests/pr_policy/test_ci_gate_guard.py) holds passing fixtures and a deliberately failing fixture for each check, including duplicate-for-missing substitution and the exact 30 s boundary.
 
 ## Releases and pinning
@@ -43,7 +43,7 @@ The suite is local stdlib unit tests that make no network calls; two tests read 
 
 | Rule | Reason | Review |
 |---|---|---|
-| Tier 3 full-suite schedule | Tier 1 and Tier 2 already run the whole suite (138 tests, about 5 s locally) on every PR and every push to `main`, so a schedule would check nothing more. | 2027-03-15 |
+| Tier 3 full-suite schedule | Tier 1 and Tier 2 already run the whole suite (140 tests, about 5 s locally) on every PR and every push to `main`, so a schedule would check nothing more. | 2027-03-15 |
 | Git-native change detection | Selecting affected tests would save a few seconds per run; running every test on every PR is simpler and checks more. | 2027-03-15 |
 | Regression budgets, confirmation sampling and drift alerts | No file is near the 30 s ceiling (slowest about 4 s) and the suite is about 5 s, so per-PR timing comparison would measure runner noise. The ceiling is enforced on every run. | 2027-03-15 |
 
