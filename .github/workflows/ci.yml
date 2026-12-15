@@ -3,7 +3,7 @@ run-name: ${{ inputs.pr && format('Refresh PR {0} transition {1}', inputs.pr, in
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       pr:
