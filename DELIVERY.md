@@ -8,7 +8,7 @@ This repository ships reusable workflows and their Python tools; it builds no ar
 
 - **Tier 1, PR gate.** The required [`ci-gate`](.github/workflows/ci.yml) job runs on every pull request. It compiles every tracked Python file, then runs the full unit suite in `tests/pr_policy`. Every PR runs every check, so no input needs to force a full rerun.
 - **Tier 2, main guard.** The same [`ci-gate`](.github/workflows/ci.yml) workflow runs on every push to `main`.
-- **Job limits.** Each job's `timeout-minutes` lives in its workflow file (at least 3 minutes).
+- **Job limits.** Each job's `timeout-minutes` lives in its workflow file and is at most `max(3, ceil(p95 × 1.5))` minutes of that job's measured run time.
 
 ## Releases and pinning
 
@@ -23,7 +23,7 @@ When `ci-gate` is red on `main`, revert the breaking commit through a Tier 1 PR 
 
 ## Flaky tests
 
-The suite is stdlib unit tests with no network or clock dependence. There is no quarantine file; a flaky test is fixed or reverted.
+The suite is local stdlib unit tests that make no network calls; two tests read today's UTC date and compute their expected results from it. There is no quarantine file; a flaky test is fixed or reverted.
 
 ## Deviations
 
