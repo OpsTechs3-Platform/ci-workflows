@@ -22,6 +22,8 @@ On policy or checker pushes to main, [policy refresh](.github/workflows/policy-r
 
 ## ci-gate enforcement
 
+To reproduce a failure locally, see the [commands for the full test gate, a single test file and the PR format check](AGENTS.md#commands).
+
 [`verify_ci_gate.py`](.github/scripts/verify_ci_gate.py) (standard library only) fails `ci-gate` when any check below fails. On pull requests it runs twice: once from the base commit (the rules being replaced) and once from the PR (the rules proposed); both must pass, and both read the base commit's timing measurement. The same two runs apply to the PR format check.
 
 - **Discover.** Test files are every tracked `tests/**/test_*.py` file, read from `git ls-files`. An untracked test file, a tracked `test_*.py` outside `tests/`, a tracked file under `tests/` that defines a `TestCase` but is not named `test_*.py`, or two test files with one module name fail.
