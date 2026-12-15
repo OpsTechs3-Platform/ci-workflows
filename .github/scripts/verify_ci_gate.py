@@ -5,21 +5,27 @@ Standard library only. The gate:
 1. Discovers test files independently: every tracked ``tests/**/test_*.py`` file, from ``git ls-files``.
    Untracked test files, tracked ``test_*.py`` files outside ``tests/`` and tracked test-case modules
    that the pattern would miss are orphans and fail the gate.
-2. Statically rejects ``time.sleep``/``asyncio.sleep`` calls, skip and expected-failure markers
-   without an allowance, and ``load_tests`` hooks (they can filter what runs).
+2. Statically rejects ``time.sleep``/``asyncio.sleep`` calls (aliases included), skip and
+   expected-failure markers without an allowance, and any module-level ``load_tests`` binding
+   (a hook can filter what runs). A module that has ``load_tests`` after import also fails.
 3. Collects native unittest IDs from every file before anything runs; import or load errors,
-   empty files and duplicate IDs fail.
-4. Runs each file as its own suite under runtime guards (sleep, outbound sockets, finite hang
-   timeout), recording every test's start and terminal outcome, then proves that each collected ID
-   ran exactly once with an allowed outcome. Equal counts are never enough: identities must match.
-5. Times each file from import through teardown and fails any file above the 30 s ceiling.
-6. Checks every job in the measured workflow against ``.github/ci-timings.json``.
+   empty files and duplicate IDs fail. Imports run under the runtime guards and the hang guard.
+4. Runs each file as its own suite under runtime guards (``time.sleep``, ``asyncio.sleep``,
+   outbound sockets, finite hang timeout), recording every test's start and terminal outcome, then
+   proves that each collected ID ran exactly once with an allowed outcome. Equal counts are never
+   enough: identities must match.
+5. Times each file's import and its run (two separate intervals, both measured) and fails any file
+   whose total is above the 30 s ceiling.
+6. Checks every job in the measured workflow against ``.github/ci-timings.json``. On pull requests
+   ``--base-timings`` names the base commit's file: no job limit may exceed the base measurement,
+   and a stale base measurement needs a newer measurement in the PR.
 
 Exit codes: 0 pass, 1 gate failure, 2 invalid invocation.
 """
 
 import argparse
 import ast
+import asyncio
 import collections
 import contextlib
 import datetime
@@ -47,7 +53,7 @@ TEST_FILE = re.compile(r"test_[^/]*\.py")
 ALLOWED_SKIPS = {}
 
 SKIP_MARKERS = {"skip", "skipIf", "skipUnless", "expectedFailure"}
-SLEEP_CALLS = {("time", "sleep"), ("asyncio", "sleep")}
+SLEEP_CALLS = {"time.sleep", "asyncio.sleep", "asyncio.tasks.sleep"}
 TERMINAL = {"success", "failure", "error", "skip", "expected_failure", "unexpected_success"}
 
 
@@ -69,17 +75,46 @@ def is_test_path(path):
     return len(parts) >= 2 and parts[0] == "tests" and TEST_FILE.fullmatch(parts[-1]) is not None
 
 
+def import_aliases(tree):
+    """{local name: dotted origin} for every import in a module (``import a as b``, ``from a import b as c``)."""
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.asname:
+                    aliases[alias.asname] = alias.name
+                else:
+                    head = alias.name.split(".")[0]
+                    aliases[head] = head
+        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    return aliases
+
+
+def resolve(node, aliases):
+    """Dotted origin of a name or attribute chain, with its first part resolved through imports."""
+    parts = _dotted(node)
+    if not parts:
+        return ""
+    return ".".join((aliases.get(parts[0], parts[0]),) + parts[1:])
+
+
 def defines_test_case(source):
+    """True when a module defines a unittest test case, however TestCase was imported."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return False
+        return True  # unreadable files under tests/ are not silently ignored
+    aliases = import_aliases(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef):
             for base in node.bases:
-                name = base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", "")
-                if name.endswith("TestCase"):
+                if resolve(base, aliases).rsplit(".", 1)[-1].endswith("TestCase"):
                     return True
+            if any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")
+                   for item in node.body):
+                return True
     return False
 
 
@@ -125,29 +160,40 @@ def static_findings(path, source, module, allowed=None):
     """Return error strings for sleeps, unallowed skip markers and load_tests hooks in one file."""
     allowed = ALLOWED_SKIPS if allowed is None else allowed
     tree = ast.parse(source, filename=path)
-    sleep_names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module in ("time", "asyncio"):
-            sleep_names.update(a.asname or a.name for a in node.names if a.name == "sleep")
+    aliases = import_aliases(tree)
     errors = []
+    for node in tree.body:
+        bound = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound = [node.name]
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            bound = [n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name)]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound = [a.asname or a.name.split(".")[0] for a in node.names]
+            if isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+                bound.append("*")
+        if "load_tests" in bound:
+            errors.append(f"{path}:{node.lineno}: module-level load_tests can filter tests; remove it")
+        elif "*" in bound:
+            errors.append(f"{path}:{node.lineno}: star import can bind load_tests or hide names; import names")
 
     def visit(node, scope):
         for child in ast.iter_child_nodes(node):
             inner = scope
             if isinstance(child, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
                 inner = scope + (child.name,)
-                if not scope and child.name == "load_tests":
-                    errors.append(f"{path}:{child.lineno}: load_tests hook can filter tests; remove it")
                 for deco in child.decorator_list:
                     target = deco.func if isinstance(deco, ast.Call) else deco
                     name = _dotted(target)
-                    if name and name[-1] in SKIP_MARKERS:
+                    origin = resolve(target, aliases)
+                    if name and origin.rsplit(".", 1)[-1] in SKIP_MARKERS:
                         test_id = ".".join((module,) + inner)
                         if test_id not in allowed:
                             errors.append(f"{path}:{deco.lineno}: @{'.'.join(name)} on {test_id} has no allowance")
             elif isinstance(child, ast.Call):
                 name = _dotted(child.func)
-                if name[-2:] in SLEEP_CALLS or (len(name) == 1 and name[0] in sleep_names):
+                if resolve(child.func, aliases) in SLEEP_CALLS:
                     errors.append(f"{path}:{child.lineno}: {'.'.join(name)}() in a unit test; use a fake clock")
                 elif name and name[-1] == "skipTest":
                     test_id = ".".join((module,) + scope)
@@ -155,7 +201,7 @@ def static_findings(path, source, module, allowed=None):
                         errors.append(f"{path}:{child.lineno}: skipTest in {test_id} has no allowance")
             elif isinstance(child, ast.Raise) and child.exc is not None:
                 exc = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
-                if _dotted(exc)[-1:] == ("SkipTest",):
+                if resolve(exc, aliases).endswith("SkipTest"):
                     test_id = ".".join((module,) + scope)
                     if test_id not in allowed:
                         errors.append(f"{path}:{child.lineno}: raise SkipTest in {test_id} has no allowance")
@@ -190,13 +236,24 @@ class Guards:
         guards = self
         inet = (socket.AF_INET, socket.AF_INET6)
 
-        def sleep(seconds=0, *args, **kwargs):
+        def from_repository(depth=2):
             # Only repository code (tests and the tools they call) may not sleep; the standard
             # library's own polling loops (for example subprocess waits) are not test sleeps.
-            caller = Path(sys._getframe(1).f_code.co_filename).resolve()
-            if caller == Path(__file__).resolve() or not caller.is_relative_to(guards.root):
+            caller = Path(sys._getframe(depth).f_code.co_filename).resolve()
+            return caller != Path(__file__).resolve() and caller.is_relative_to(guards.root), caller.name
+
+        def sleep(seconds=0, *args, **kwargs):
+            inside, name = from_repository()
+            if not inside:
                 return original_sleep(seconds, *args, **kwargs)
-            raise guards._record(f"time.sleep({seconds!r}) called from {caller.name}")
+            raise guards._record(f"time.sleep({seconds!r}) called from {name}")
+
+        def async_sleep(delay=0, *args, **kwargs):
+            # A plain function, so the check runs where the coroutine is created, in the caller.
+            inside, name = from_repository()
+            if not inside:
+                return original_async_sleep(delay, *args, **kwargs)
+            raise guards._record(f"asyncio.sleep({delay!r}) called from {name}")
 
         def connect(sock, address, *args):
             if sock.family in inet:
@@ -220,10 +277,13 @@ class Guards:
             raise guards._record(f"socket.getaddrinfo for {host!r}")
 
         original_sleep = time.sleep
+        original_async_sleep = asyncio.sleep
         original_connect = socket.socket.connect
         original_connect_ex = socket.socket.connect_ex
         original_sendto = socket.socket.sendto
         self._set(time, "sleep", sleep)
+        self._set(asyncio, "sleep", async_sleep)
+        self._set(asyncio.tasks, "sleep", async_sleep)
         self._set(socket.socket, "connect", connect)
         self._set(socket.socket, "connect_ex", connect_ex)
         self._set(socket.socket, "sendto", sendto)
@@ -289,22 +349,27 @@ def isolated_imports():
         sys.modules.update(modules)
 
 
-def collect(root, files, guards, clock):
-    """Import and load every file before any test runs. Returns ({path: (tests, seconds)}, errors)."""
+def collect(root, files, guards, clock, hang_seconds=HANG_SECONDS):
+    """Import and load every file before any test runs. Returns ({path: (tests, seconds)}, errors).
+
+    Each file is imported afresh (an earlier file may have imported it as a helper), under the
+    runtime guards and its own hang guard, and the import is timed.
+    """
     collected, errors = {}, []
     for path in files:
         full = (Path(root) / path).resolve()
         stem = full.stem
-        cached = sys.modules.get(stem)
-        if cached is not None and Path(getattr(cached, "__file__", "") or "").resolve() != full:
-            del sys.modules[stem]
+        sys.modules.pop(stem, None)
         sys.path.insert(0, str(full.parent))
         loader = unittest.TestLoader()
         guards.current = f"<import {path}>"
         started = clock()
         try:
-            module = importlib.import_module(stem)
-            tests = list(iter_tests(loader.loadTestsFromModule(module)))
+            with hang_guard(hang_seconds, f"{path} (import)"):
+                module = importlib.import_module(stem)
+                if hasattr(module, "load_tests"):
+                    raise GateError("module has load_tests after import; it can filter tests")
+                tests = list(iter_tests(loader.loadTestsFromModule(module)))
         except Exception as exc:  # noqa: BLE001 - every import error fails the gate
             errors.append(f"{path}: import failed: {type(exc).__name__}: {exc}")
             continue
@@ -420,65 +485,134 @@ def file_time_errors(seconds_by_file, ceiling=FILE_CEILING_SECONDS):
 
 
 def workflow_timeouts(text):
-    """{job id: timeout-minutes or None} from a workflow file's top-level ``jobs:`` block."""
-    jobs, current, in_jobs = {}, None, False
-    for line in text.splitlines():
+    """({job id: timeout-minutes or None}, errors) from a workflow's top-level ``jobs:`` block.
+
+    Only the block style this repository uses is accepted: job ids at two spaces, job keys at four.
+    Anything else under ``jobs:`` fails closed rather than letting a job escape its limit.
+    """
+    jobs, errors, current, in_jobs = {}, [], None, False
+    for number, line in enumerate(text.splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
+        if "\t" in line[:len(line) - len(line.lstrip())]:
+            errors.append(f"line {number}: tab indentation is not supported")
+            continue
         if not line.startswith(" "):
-            in_jobs = line.rstrip() == "jobs:"
+            key = re.fullmatch(r"([A-Za-z0-9_-]+|'[^']*'|\"[^\"]*\"):(.*)", line)
+            name = key.group(1).strip("'\"") if key else None
+            in_jobs = name == "jobs"
             current = None
+            if in_jobs and key.group(2).split("#", 1)[0].strip():
+                errors.append(f"line {number}: jobs must be a block mapping")
             continue
         if not in_jobs:
             continue
-        match = re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*", line)
-        if match:
+        indent = len(line) - len(line.lstrip(" "))
+        if indent == 2:
+            match = re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*(#.*)?", line)
+            if not match:
+                errors.append(f"line {number}: unsupported job declaration {line.strip()!r}")
+                current = None
+                continue
             current = match.group(1)
+            if current in jobs:
+                errors.append(f"line {number}: job {current} is declared twice")
             jobs[current] = None
-            continue
-        match = re.fullmatch(r"    timeout-minutes:\s*(\S+)\s*(#.*)?", line)
-        if match and current:
-            value = match.group(1)
-            jobs[current] = int(value) if value.isdigit() else value
-    return jobs
+        elif indent < 4 or current is None:
+            errors.append(f"line {number}: unsupported YAML under jobs: {line.strip()!r}")
+        elif indent == 4 and re.match(r"\s*[\"']?timeout-minutes[\"']?\s*:", line):
+            match = re.fullmatch(r"    timeout-minutes:\s*([0-9]+)\s*(#.*)?", line)
+            if match:
+                jobs[current] = int(match.group(1))
+            else:
+                jobs[current] = line.split(":", 1)[1].split("#", 1)[0].strip()
+    return jobs, errors
 
 
-def job_limit_errors(root, today):
-    root = Path(root)
+def load_timings(path):
+    """(data, errors) for one ci-timings.json file; checks shape, not age."""
+    label = str(path)
     try:
-        data = json.loads((root / TIMINGS_PATH).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return [f"{TIMINGS_PATH}: unreadable: {exc}"]
-    errors = []
+        return None, [f"{label}: unreadable: {exc}"]
     keys = {"measured_at", "workflow", "runs", "first_run", "last_run", "jobs"}
     if not isinstance(data, dict) or set(data) != keys:
-        return [f"{TIMINGS_PATH}: keys must be exactly {sorted(keys)}"]
+        return None, [f"{label}: keys must be exactly {sorted(keys)}"]
+    errors = []
     try:
-        measured = datetime.date.fromisoformat(data["measured_at"])
+        data["measured_at"] = datetime.date.fromisoformat(data["measured_at"])
     except (TypeError, ValueError):
-        return [f"{TIMINGS_PATH}: measured_at must be YYYY-MM-DD"]
-    age = (today - measured).days
-    if age < 0 or age > TIMINGS_MAX_AGE_DAYS:
-        errors.append(f"{TIMINGS_PATH}: measured_at {measured} is {age} days old (allowed 0..{TIMINGS_MAX_AGE_DAYS})")
+        errors.append(f"{label}: measured_at must be YYYY-MM-DD")
     for key in ("runs", "first_run", "last_run"):
         if not isinstance(data[key], int) or isinstance(data[key], bool) or data[key] <= 0:
-            errors.append(f"{TIMINGS_PATH}: {key} must be a positive integer")
+            errors.append(f"{label}: {key} must be a positive integer")
+    if not errors and data["first_run"] > data["last_run"]:
+        errors.append(f"{label}: first_run is after last_run")
+    if not isinstance(data["workflow"], str) or not isinstance(data["jobs"], dict) or not data["jobs"]:
+        errors.append(f"{label}: workflow must be a path and jobs a non-empty object")
+    else:
+        for job, entry in data["jobs"].items():
+            p95 = entry.get("p95_minutes") if isinstance(entry, dict) else None
+            if not isinstance(p95, (int, float)) or isinstance(p95, bool) or not 0 < p95 < 1e6 \
+                    or set(entry) != {"p95_minutes"}:
+                errors.append(f"{label}: {job} needs exactly one positive p95_minutes")
+    return (None if errors else data), errors
+
+
+def limits(data):
+    return {job: max(3, math.ceil(entry["p95_minutes"] * 1.5)) for job, entry in data["jobs"].items()}
+
+
+def fresh(data, today):
+    return 0 <= (today - data["measured_at"]).days <= TIMINGS_MAX_AGE_DAYS
+
+
+def job_limit_errors(root, today, base_timings=None):
+    """Check the workflow's job limits against the measurement.
+
+    The PR's own ``.github/ci-timings.json`` must be valid and at most 35 days old, and every job
+    limit must fit it. When ``base_timings`` (the base commit's file) exists, every limit must also
+    fit the base measurement, so a PR cannot raise a limit with numbers it supplies itself; and a
+    stale base measurement is only replaced by a newer sample (a later ``last_run``).
+    """
+    root = Path(root)
+    data, errors = load_timings(root / TIMINGS_PATH)
+    if data is None:
+        return errors
+    if not fresh(data, today):
+        age = (today - data["measured_at"]).days
+        errors.append(f"{TIMINGS_PATH}: measured_at {data['measured_at']} is {age} days old "
+                      f"(allowed 0..{TIMINGS_MAX_AGE_DAYS}); re-measure from recent first-attempt PR runs")
+    caps = {}
+    if base_timings is not None and Path(base_timings).exists():
+        base, base_errors = load_timings(base_timings)
+        if base is None:
+            return errors + [f"base measurement: {e}" for e in base_errors]
+        if base["workflow"] != data["workflow"]:
+            errors.append(f"{TIMINGS_PATH}: workflow changed from {base['workflow']} to {data['workflow']}")
+        if not fresh(base, today) and data["last_run"] <= base["last_run"]:
+            errors.append(f"base measurement from {base['measured_at']} is stale and the PR adds no newer "
+                          f"runs (last_run {data['last_run']} <= {base['last_run']})")
+        caps = limits(base)
     try:
-        timeouts = workflow_timeouts((root / str(data["workflow"])).read_text(encoding="utf-8"))
-    except (OSError, TypeError) as exc:
+        timeouts, parse_errors = workflow_timeouts((root / data["workflow"]).read_text(encoding="utf-8"))
+    except OSError as exc:
         return errors + [f"{TIMINGS_PATH}: workflow unreadable: {exc}"]
-    jobs = data["jobs"] if isinstance(data["jobs"], dict) else {}
+    errors.extend(f"{data['workflow']}: {e}" for e in parse_errors)
+    own = limits(data)
     for job, timeout in sorted(timeouts.items()):
-        p95 = (jobs.get(job) or {}).get("p95_minutes") if isinstance(jobs.get(job), dict) else None
-        if not isinstance(p95, (int, float)) or isinstance(p95, bool) or p95 <= 0:
-            errors.append(f"{job}: no positive p95_minutes in {TIMINGS_PATH}")
-            continue
-        limit = max(3, math.ceil(p95 * 1.5))
-        if not isinstance(timeout, int) or timeout <= 0:
+        if job not in own:
+            errors.append(f"{job}: no entry in {TIMINGS_PATH}")
+        elif not isinstance(timeout, int) or timeout <= 0:
             errors.append(f"{job}: timeout-minutes must be a positive integer, got {timeout!r}")
-        elif timeout > limit:
-            errors.append(f"{job}: timeout-minutes {timeout} exceeds max(3, ceil({p95} x 1.5)) = {limit}")
-    for job in sorted(set(jobs) - set(timeouts)):
+        elif timeout > own[job]:
+            errors.append(f"{job}: timeout-minutes {timeout} exceeds max(3, ceil("
+                          f"{data['jobs'][job]['p95_minutes']} x 1.5)) = {own[job]}")
+        elif job in caps and timeout > caps[job]:
+            errors.append(f"{job}: timeout-minutes {timeout} exceeds the base measurement's limit {caps[job]}; "
+                          "a limit is raised only after a reviewed re-measurement is on the base branch")
+    for job in sorted(set(own) - set(timeouts)):
         errors.append(f"{TIMINGS_PATH}: job {job} is not in {data['workflow']}")
     if not timeouts:
         errors.append(f"{data['workflow']}: no jobs found")
@@ -489,7 +623,7 @@ def job_limit_errors(root, today):
 
 
 def verify(root, stream=None, clock=time.perf_counter, hang_seconds=HANG_SECONDS,
-           allowed=None, today=None, check_limits=True):
+           allowed=None, today=None, check_limits=True, base_timings=None):
     """Run the whole gate. Returns (errors, summary dict)."""
     root = Path(root).resolve()
     stream = stream if stream is not None else sys.stdout
@@ -503,7 +637,7 @@ def verify(root, stream=None, clock=time.perf_counter, hang_seconds=HANG_SECONDS
             errors.append(f"{path}: syntax error: {exc}")
     summary = {"files": len(files), "collected": 0, "executed": 0, "seconds": {}}
     with isolated_imports(), Guards(root) as guards:
-        collected, collect_errors = collect(root, files, guards, clock)
+        collected, collect_errors = collect(root, files, guards, clock, hang_seconds)
         errors.extend(collect_errors)
         expected = [t.id() for tests, _ in collected.values() for t in tests]
         summary["collected"] = len(expected)
@@ -524,15 +658,18 @@ def verify(root, stream=None, clock=time.perf_counter, hang_seconds=HANG_SECONDS
     errors.extend(f"guard: {v}" for v in guards.violations)
     errors.extend(file_time_errors(summary["seconds"]))
     if check_limits:
-        errors.extend(job_limit_errors(root, today or datetime.datetime.now(datetime.timezone.utc).date()))
+        today = today or datetime.datetime.now(datetime.timezone.utc).date()
+        errors.extend(job_limit_errors(root, today, base_timings))
     return errors, summary
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    parser.add_argument("--base-timings", help="The base commit's ci-timings.json (pull requests); "
+                        "limits may not exceed it. A missing file means the base has none yet.")
     args = parser.parse_args(argv)
-    errors, summary = verify(args.root)
+    errors, summary = verify(args.root, base_timings=args.base_timings)
     print()
     for path, seconds in sorted(summary["seconds"].items()):
         print(f"{seconds:8.3f} s  {path}")

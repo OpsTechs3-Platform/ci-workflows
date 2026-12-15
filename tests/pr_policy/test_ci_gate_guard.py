@@ -114,10 +114,44 @@ class DiscoveryTests(unittest.TestCase):
         self.assertTrue(has(errors, "missing: test_fx_setup.Alpha.test_one"), errors)
         self.assertTrue(has(errors, "unexpected:", "setUpClass"), errors)
 
-    def test_load_tests_hook_is_rejected(self):
-        source = PASSING + "\ndef load_tests(loader, tests, pattern):\n    return tests\n"
-        errors, _, _ = FixtureRepo(self).add("tests/unit/test_fx_hook.py", source).verify()
-        self.assertTrue(has(errors, "load_tests hook"), errors)
+    def test_every_kind_of_load_tests_hook_is_rejected_before_collection(self):
+        hooks = {
+            "def": "def load_tests(loader, tests, pattern):\n    return loader.suiteClass()\n",
+            "assign": "load_tests = lambda loader, tests, pattern: loader.suiteClass()\n",
+            "import": "from unittest.loader import TestLoader as load_tests\n",
+        }
+        for kind, hook in hooks.items():
+            with self.subTest(kind=kind):
+                repo = FixtureRepo(self).add("tests/unit/test_fx_hook.py", PASSING + "\n" + hook)
+                errors, summary, _ = repo.verify()
+                self.assertTrue(has(errors, "module-level load_tests"), errors)
+                self.assertTrue(has(errors, "import failed", "load_tests after import"), errors)
+                self.assertEqual(summary["executed"], 0)
+
+    def test_load_tests_bound_only_at_runtime_is_rejected(self):
+        source = PASSING + "\nglobals()['load_' + 'tests'] = lambda loader, tests, pattern: loader.suiteClass()\n"
+        errors, summary, _ = FixtureRepo(self).add("tests/unit/test_fx_dynhook.py", source).verify()
+        self.assertEqual(errors, ["tests/unit/test_fx_dynhook.py: import failed: GateError: "
+                                  "module has load_tests after import; it can filter tests"])
+        self.assertEqual(summary["executed"], 0)
+
+    def test_star_import_is_rejected(self):
+        source = "from unittest import *\n" + PASSING
+        errors, _, _ = FixtureRepo(self).add("tests/unit/test_fx_star.py", source).verify()
+        self.assertTrue(has(errors, "star import"), errors)
+
+    def test_aliased_test_cases_outside_the_pattern_are_orphans(self):
+        variants = {
+            "from_alias": "from unittest import TestCase as TC\n\nclass A(TC):\n    def check(self):\n        pass\n",
+            "module_alias": "import unittest as u\n\nclass A(u.TestCase):\n    def check(self):\n        pass\n",
+            "test_methods": "from fixtures import Base\n\nclass A(Base):\n    def test_x(self):\n        pass\n",
+        }
+        for kind, source in variants.items():
+            with self.subTest(kind=kind):
+                repo = FixtureRepo(self).add("tests/unit/test_fx_alpha.py", PASSING)
+                repo.add("tests/unit/helpers.py", source)
+                errors, _, _ = repo.verify()
+                self.assertTrue(has(errors, "orphan", "tests/unit/helpers.py"), errors)
 
 
 class ReconcileTests(unittest.TestCase):
@@ -228,13 +262,37 @@ class IsolationTests(unittest.TestCase):
         errors, _, _ = FixtureRepo(self).add("tests/unit/test_fx_alias.py", source).verify()
         self.assertTrue(has(errors, "guard: test_fx_alias.Alpha.test_two: time.sleep"), errors)
 
+    def test_asyncio_sleep_fails_statically_and_at_runtime(self):
+        source = PASSING.replace("import unittest", "import asyncio as aio\nimport unittest").replace(
+            "self.assertTrue(True)", "aio.run(aio.sleep(0))")
+        errors, _, _ = FixtureRepo(self).add("tests/unit/test_fx_async.py", source).verify()
+        self.assertTrue(has(errors, "aio.sleep() in a unit test"), errors)
+        self.assertTrue(has(errors, "guard: test_fx_async.Alpha.test_two: asyncio.sleep(0) called"), errors)
+
+    def test_sleeps_hidden_from_the_static_scan_fail_at_runtime(self):
+        for module in ("time", "asyncio"):
+            with self.subTest(module=module):
+                call = f"getattr({module}, 'sl' + 'eep')(0)"
+                source = PASSING.replace("import unittest", f"import {module}\nimport unittest").replace(
+                    "self.assertTrue(True)", call)
+                errors, _, _ = FixtureRepo(self).add("tests/unit/test_fx_hidden.py", source).verify()
+                self.assertEqual(errors, [f"failed: test_fx_hidden.Alpha.test_two ended with error",
+                                          f"guard: test_fx_hidden.Alpha.test_two: {module}.sleep(0) called "
+                                          "from test_fx_hidden.py"])
+
+    def test_sleep_at_import_time_fails(self):
+        source = "import time\ngetattr(time, 'sl' + 'eep')(0)\n" + PASSING
+        errors, _, _ = FixtureRepo(self).add("tests/unit/test_fx_impsleep.py", source).verify()
+        self.assertTrue(has(errors, "import failed", "time.sleep(0)"), errors)
+        self.assertTrue(has(errors, "guard: <import tests/unit/test_fx_impsleep.py>"), errors)
+
     def test_from_import_sleep_is_caught_statically(self):
         findings = gate.static_findings("t.py", "from time import sleep as nap\nnap(1)\n", "t", {})
         self.assertTrue(has(findings, "nap() in a unit test"), findings)
 
     def test_outbound_socket_attempts_fail(self):
         for call in ("socket.create_connection(('example.invalid', 9))",
-                     "socket.socket().connect(('example.invalid', 9))",
+                     "with socket.socket() as s: s.connect(('example.invalid', 9))",
                      "socket.getaddrinfo('example.invalid', 9)"):
             with self.subTest(call=call):
                 source = PASSING.replace("import unittest", "import socket\nimport unittest").replace(
@@ -265,6 +323,14 @@ class IsolationTests(unittest.TestCase):
         self.assertIn("failed: test_fx_hang.Alpha.test_two ended with error", errors)
         self.assertIn("tests/unit/test_fx_hang.py: exceeded the 0.2 s hang guard", output)
 
+    def test_hang_guard_covers_import(self):
+        source = ("import time\ndeadline = time.monotonic() + 10\nwhile time.monotonic() < deadline:\n"
+                  "    pass\n" + PASSING)
+        errors, summary, _ = FixtureRepo(self).add("tests/unit/test_fx_imphang.py", source).verify(hang_seconds=0.2)
+        self.assertTrue(has(errors, "import failed", "test_fx_imphang.py (import): exceeded the 0.2 s hang guard"),
+                        errors)
+        self.assertEqual(summary["executed"], 0)
+
 
 class FileCeilingTests(unittest.TestCase):
     def test_exact_thirty_second_boundary(self):
@@ -282,17 +348,52 @@ class FileCeilingTests(unittest.TestCase):
                 self.assertEqual(summary["seconds"]["tests/unit/test_fx_alpha.py"], step * 2)
                 self.assertEqual(has(errors, "per-file ceiling"), expect_breach, errors)
 
+    def test_import_time_is_inside_the_file_timer(self):
+        # The clock advances only when fixture code runs: once at import, once in the test.
+        trace = []
+        sys.modules["gate_fixture_trace"] = trace
+        self.addCleanup(sys.modules.pop, "gate_fixture_trace", None)
+        source = PASSING.replace("import unittest", "import sys\nimport unittest\nsys.modules['gate_fixture_trace']"
+                                 ".append('import')").replace("self.assertTrue(True)",
+                                                              "sys.modules['gate_fixture_trace'].append('run')")
+        repo = FixtureRepo(self).add("tests/unit/test_fx_trace.py", source)
+        errors, summary, _ = repo.verify(clock=lambda: 10.0 * len(trace))
+        self.assertEqual(errors, [])
+        self.assertEqual(trace, ["import", "run"])
+        self.assertEqual(summary["seconds"]["tests/unit/test_fx_trace.py"], 20.0)
+
+    def test_a_helper_imported_earlier_is_imported_and_timed_again(self):
+        # test_fx_b runs first and imports test_fx_c; test_fx_c's own import must still be timed.
+        trace = []
+        sys.modules["gate_fixture_trace"] = trace
+        self.addCleanup(sys.modules.pop, "gate_fixture_trace", None)
+        helper = PASSING.replace("import unittest", "import sys\nimport unittest\n"
+                                 "sys.modules['gate_fixture_trace'].append('import')\nHELPER = 1")
+        repo = FixtureRepo(self).add("tests/unit/test_fx_c.py", helper)
+        repo.add("tests/unit/test_fx_b.py", "from test_fx_c import HELPER\n" + PASSING.replace("Alpha", "Beta"))
+        errors, summary, _ = repo.verify(clock=lambda: 10.0 * len(trace))
+        self.assertEqual(errors, [])
+        self.assertEqual(trace, ["import", "import"])
+        self.assertEqual(summary["seconds"]["tests/unit/test_fx_c.py"], 10.0)
+
 
 class JobLimitTests(unittest.TestCase):
     WORKFLOW = "name: CI\non: push\njobs:\n  ci-gate:\n    runs-on: x\n    timeout-minutes: 3\n    steps: []\n"
+    TODAY = date(2026, 12, 15)
 
-    def limits(self, timings, workflow=WORKFLOW, today=date(2026, 12, 15)):
+    def limits(self, timings, workflow=WORKFLOW, today=TODAY, base=None):
         repo = FixtureRepo(self).add(".github/workflows/ci.yml", workflow)
         repo.add(".github/ci-timings.json", json.dumps(timings))
-        return gate.job_limit_errors(repo.root, today)
+        base_path = None
+        if base is not None:
+            base_path = repo.root / "base-timings.json"
+            if base != "missing":
+                base_path.write_text(base if isinstance(base, str) else json.dumps(base), encoding="utf-8")
+        return gate.job_limit_errors(repo.root, today, base_path)
 
-    def timings(self, **changes):
-        data = {"measured_at": "2026-12-15", "workflow": ".github/workflows/ci.yml", "runs": 11,
+    @staticmethod
+    def timings(**changes):
+        data = {"measured_at": "2026-12-15", "workflow": ".github/workflows/ci.yml", "runs": 6,
                 "first_run": 1, "last_run": 2, "jobs": {"ci-gate": {"p95_minutes": 0.12}}}
         data.update(changes)
         return data
@@ -306,9 +407,14 @@ class JobLimitTests(unittest.TestCase):
         self.assertTrue(has(self.limits(self.timings(), inflated), "exceeds max(3, ceil(0.12 x 1.5)) = 3"))
         missing = self.WORKFLOW.replace("    timeout-minutes: 3\n", "")
         self.assertTrue(has(self.limits(self.timings(), missing), "timeout-minutes must be a positive integer"))
-        self.assertTrue(has(self.limits(self.timings(jobs={})), "ci-gate: no positive p95_minutes"))
+        expression = self.WORKFLOW.replace("timeout-minutes: 3", "timeout-minutes: ${{ inputs.t }}")
+        self.assertTrue(has(self.limits(self.timings(), expression), "positive integer", "inputs.t"))
+        self.assertTrue(has(self.limits(self.timings(jobs={})), "jobs a non-empty object"))
+        other = self.timings(jobs={"build": {"p95_minutes": 1}})
+        self.assertTrue(has(self.limits(other), "ci-gate: no entry"))
         self.assertTrue(has(self.limits(self.timings(), today=date(2027, 1, 20)), "36 days old"))
         self.assertTrue(has(self.limits(self.timings(runs=0)), "runs must be a positive integer"))
+        self.assertTrue(has(self.limits(self.timings(first_run=3)), "first_run is after last_run"))
 
     def test_p95_sets_the_limit_above_the_floor(self):
         bigger = self.WORKFLOW.replace("timeout-minutes: 3", "timeout-minutes: 6")
@@ -316,10 +422,52 @@ class JobLimitTests(unittest.TestCase):
         self.assertEqual(self.limits(self.timings(jobs={"ci-gate": {"p95_minutes": 3.9}}), bigger), [])
         self.assertTrue(has(self.limits(self.timings(jobs={"ci-gate": {"p95_minutes": 3.3}}), bigger), "= 5"))
 
+    def test_commented_job_declaration_is_still_checked(self):
+        workflow = self.WORKFLOW.replace("  ci-gate:\n", "  ci-gate:  # required check\n") + \
+            "  extra: # no limit, no timings\n    runs-on: x\n"
+        errors = self.limits(self.timings(), workflow)
+        self.assertEqual(errors, ["extra: no entry in .github/ci-timings.json"])
+
+    def test_unsupported_yaml_under_jobs_fails_closed(self):
+        cases = {
+            "flow job": self.WORKFLOW + "  build: {runs-on: x, timeout-minutes: 90}\n",
+            "quoted job": self.WORKFLOW + '  "build":\n    timeout-minutes: 90\n',
+            "odd indent": self.WORKFLOW + "   build:\n",
+            "tab": self.WORKFLOW + "\t  build:\n",
+            "flow jobs": "name: CI\njobs: {ci-gate: {timeout-minutes: 90}}\n",
+        }
+        for name, workflow in cases.items():
+            with self.subTest(case=name):
+                self.assertTrue(has(self.limits(self.timings(), workflow), ".github/workflows/ci.yml: line"),
+                                self.limits(self.timings(), workflow))
+
+    def test_parser_reads_commented_and_nested_timeouts(self):
+        text = ("jobs:\n  a: # first\n    timeout-minutes: 3 # floor\n    steps:\n      - run: x\n"
+                "        timeout-minutes: 99\n  b:\n    runs-on: x\n")
+        self.assertEqual(gate.workflow_timeouts(text), ({"a": 3, "b": None}, []))
+
+    def test_pr_cannot_raise_a_limit_above_the_base_measurement(self):
+        raised = self.timings(jobs={"ci-gate": {"p95_minutes": 3}}, last_run=5)
+        workflow = self.WORKFLOW.replace("timeout-minutes: 3", "timeout-minutes: 5")
+        errors = self.limits(raised, workflow, base=self.timings())
+        self.assertEqual(errors, ["ci-gate: timeout-minutes 5 exceeds the base measurement's limit 3; "
+                                  "a limit is raised only after a reviewed re-measurement is on the base branch"])
+        self.assertEqual(self.limits(raised, workflow), [])  # head-only (push) run uses the merged file
+
+    def test_base_without_a_measurement_uses_the_pr_file(self):
+        self.assertEqual(self.limits(self.timings(), base="missing"), [])
+
+    def test_stale_base_needs_newer_runs_in_the_pr(self):
+        stale = self.timings(measured_at="2026-10-01")
+        self.assertEqual(self.limits(self.timings(), base=self.timings()), [])
+        self.assertTrue(has(self.limits(self.timings(), base=stale), "is stale and the PR adds no newer runs"))
+        self.assertEqual(self.limits(self.timings(last_run=3), base=stale), [])
+        self.assertTrue(has(self.limits(self.timings(last_run=3), base="{"), "base measurement:"))
+
     def test_repository_timings_match_its_workflow(self):
         root = Path(__file__).resolve().parents[2]
         measured = date.fromisoformat(json.loads((root / gate.TIMINGS_PATH).read_text())["measured_at"])
-        self.assertEqual(gate.job_limit_errors(root, measured), [])
+        self.assertEqual(gate.job_limit_errors(root, measured, root / gate.TIMINGS_PATH), [])
 
 
 class PrFormatTests(unittest.TestCase):
@@ -349,9 +497,19 @@ class PrFormatTests(unittest.TestCase):
         self.assertTrue(has(self.errors(body=body)[1], "'Changelog:' is missing"))
 
     def test_bad_titles_fail(self):
-        for title in ("", "[WIP] Add a check", "DRAFT: Add a check", "Add a check 2026-12-15", "x" * 71, "a\nb"):
+        for title in ("", "[WIP] Add a check", "DRAFT: Add a check", "Add a check 2026-12-15", "x" * 71, "a\nb",
+                      "Add a [WIP] check", "Add a check WIP", "Add (wip) check", "feat: Add a check",
+                      "ci(gate): Add a check", "[ci] Add a check", "fix!: Add a check"):
             with self.subTest(title=title):
                 self.assertTrue(self.errors(title=title)[1])
+        for title in ("Add a check", "Swipe left: rename wipe helper", "Use DRAFTING rules for reviews"):
+            with self.subTest(title=title):
+                self.assertEqual(self.errors(title=title), (False, []))
+
+    def test_declared_prefix_is_allowed(self):
+        with mock.patch.object(pr_format_check, "ALLOWED_TITLE_PREFIXES", frozenset({"docs:"})):
+            self.assertEqual(self.errors(title="docs: Fix a link"), (False, []))
+            self.assertTrue(self.errors(title="feat: Add a check")[1])
 
     def test_dependency_bots_are_exempt(self):
         self.assertEqual(self.errors(title="", body="", author="dependabot[bot]"), (True, []))

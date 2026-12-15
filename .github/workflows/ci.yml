@@ -22,14 +22,18 @@ jobs:
         with:
           persist-credentials: false
       # The gate scripts also run from the PR's base commit, so a PR is checked under the rules it
-      # would replace as well as the rules it proposes.
-      - name: Check out base gate scripts
+      # would replace as well as the rules it proposes. The base commit's timing measurement caps
+      # every job limit, so a PR cannot raise a limit with numbers it supplies itself.
+      - name: Check out base gate scripts and timings
         if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           path: .base-gate
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            /.github/scripts/
+            /.github/ci-timings.json
+          sparse-checkout-cone-mode: false
           persist-credentials: false
       - name: Check Python syntax
         run: |
@@ -57,10 +61,15 @@ jobs:
           done
       - name: Verify and run every unit test
         run: |
+          base_timings=()
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            # A missing file means the base has no measurement yet; the verifier then uses the PR's.
+            base_timings=(--base-timings .base-gate/.github/ci-timings.json)
+          fi
           for dir in .base-gate/.github/scripts .github/scripts; do
             if [ -f "$dir/verify_ci_gate.py" ]; then
               echo "::group::Test gate from $dir"
-              python3 -I -B "$dir/verify_ci_gate.py" --root .
+              python3 -I -B "$dir/verify_ci_gate.py" --root . "${base_timings[@]}"
               echo "::endgroup::"
             elif [ "$dir" = .base-gate/.github/scripts ] && [ "$GITHUB_EVENT_NAME" = pull_request ]; then
               echo "::notice::Base commit has no verify_ci_gate.py (first PR that adds it)"

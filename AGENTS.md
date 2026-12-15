@@ -39,7 +39,7 @@ No setup, build or dependencies: Python 3 standard library only.
 
 ## Critical paths
 
-A change is critical when it touches `.github/workflows/`, `.github/scripts/`, `.github/ci-timings.json`, `.github/pull_request_template.md`, the root Python tools or `labels.json` (they run as CI and release gates here or in caller repositories); when it deletes, skips or weakens a test; or when it makes previously private material public. A critical change gets one independent review at the exact head and merges only with that review and a green `ci-gate`. Any other change (for example docs, added tests or refactors) merges on a green `ci-gate` with no review.
+A change is critical when it touches anything under `.github/` (workflows, gate scripts, `ci-timings.json`, the PR template), the root Python tools or `labels.json` (they run as CI and release gates here or in caller repositories); when it deletes, skips or weakens a test; or when it makes previously private material public. A critical change gets one independent review at the exact head and merges only with that review and a green `ci-gate`. Any other change (for example docs, added tests or refactors) merges on a green `ci-gate` with no review.
 
 ## Data safety and privacy
 

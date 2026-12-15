@@ -2,7 +2,8 @@
 
 Standard library only; reads the GitHub Actions event file, so it makes no API calls.
 
-Title: one line, at most 70 characters, no status tags ([WIP], WIP:, DRAFT:) and no YYYY-MM-DD dates.
+Title: one line, at most 70 characters, no WIP or DRAFT marker anywhere, no YYYY-MM-DD dates and no
+scope prefix (``feat:``, ``ci(gate):``, ``[ci]``) unless it is listed in ALLOWED_TITLE_PREFIXES.
 Body (HTML comments and fenced code blocks are ignored):
 - the first non-empty line is ``Closes #n``, ``Fixes #n``, ``Refs #n`` or ``No issue: <reason>``;
 - ``What:``, ``Why:``, ``Test:`` and ``Changelog:`` each have a value on the same line or the lines
@@ -23,8 +24,10 @@ TITLE_MAX = 70
 EXEMPT_AUTHORS = frozenset({"dependabot[bot]", "renovate[bot]", "app/dependabot", "app/renovate"})
 LINK = re.compile(r"(?:(?:Closes|Fixes|Refs) #[1-9]\d*\b.*|No issue: *\S.*)", re.IGNORECASE)
 FIELD = re.compile(r"(?:[#>*_\s-]*)(%s)(?:[*_]*):(?:[*_]*)\s*(.*)" % "|".join(FIELDS), re.IGNORECASE)
-STATUS_TAG = re.compile(r"^\s*(?:\[(?:WIP|DRAFT)\]|(?:WIP|DRAFT):)|(?:\[(?:WIP|DRAFT)\]|(?:WIP|DRAFT):)\s*$",
-                        re.IGNORECASE)
+STATUS_TAG = re.compile(r"(?<![A-Za-z0-9])(?:WIP|DRAFT)(?![A-Za-z0-9])", re.IGNORECASE)
+SCOPE_PREFIX = re.compile(r"\s*(\[[^\]]*\]|[A-Za-z][\w./-]*(?:\([^)]*\))?!?:)")
+# Declared title prefixes (lower case, e.g. "docs:"). None are declared: titles start with a plain verb.
+ALLOWED_TITLE_PREFIXES = frozenset()
 ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 
 
@@ -54,8 +57,11 @@ def title_errors(title):
         errors.append("title must be a single line")
     if len(title.strip()) > TITLE_MAX:
         errors.append(f"title exceeds {TITLE_MAX} characters ({len(title.strip())})")
-    if STATUS_TAG.search(title.strip()):
-        errors.append("title contains a status tag (for example [WIP], WIP:, DRAFT:)")
+    if STATUS_TAG.search(title):
+        errors.append("title contains a WIP or DRAFT marker; mark the PR as a draft instead")
+    prefix = SCOPE_PREFIX.match(title)
+    if prefix and prefix.group(1).lower() not in ALLOWED_TITLE_PREFIXES:
+        errors.append(f"title starts with the undeclared prefix {prefix.group(1)!r}; start with a plain verb")
     if ISO_DATE.search(title):
         errors.append("title contains a YYYY-MM-DD date")
     return errors
