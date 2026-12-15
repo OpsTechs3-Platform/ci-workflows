@@ -23,6 +23,7 @@ Reusable GitHub Actions workflows and the stdlib Python tools they run: preset l
 No setup, build or dependencies: Python 3 standard library only.
 
 - Local test gate as `ci-gate` runs it (discovers, runs and reconciles every test; see [Delivery](DELIVERY.md#ci-gate-enforcement)): `python3 -I -B .github/scripts/verify_ci_gate.py --root .`
+- Main guard after the syntax check: `python3 -I -B -m unittest discover -s tests/pr_policy -p test_critical_review.py` (see [Hosted checks](DELIVERY.md#hosted-checks)).
 - Full test suite: `python3 -I -B -m unittest discover -s tests/pr_policy -p "test_*.py"`
 - One test file: `python3 -I -B -m unittest discover -s tests/pr_policy -p test_hygiene.py`
 - PR format: `python3 -I -B .github/scripts/pr_format_check.py --title "<title>" --body-file <file>`

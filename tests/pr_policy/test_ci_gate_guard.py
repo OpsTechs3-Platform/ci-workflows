@@ -498,6 +498,31 @@ class JobLimitTests(unittest.TestCase):
         self.assertEqual(gate.job_limit_errors(root, measured, root / gate.TIMINGS_PATH), [])
 
 
+class WorkflowTests(unittest.TestCase):
+    def test_pr_and_dispatch_share_the_required_gate(self):
+        ci = (SCRIPTS.parent / "workflows/ci.yml").read_text()
+        self.assertIn("types: [opened, synchronize, reopened, edited]", ci)
+        self.assertNotIn("ready_for_review", ci)
+        self.assertNotIn("  push:", ci)
+        self.assertIn("  workflow_dispatch:", ci)
+        self.assertIn("group: ci-pr-${{ inputs.pr || github.event.pull_request.number }}", ci)
+        self.assertIn("cancel-in-progress: true", ci)
+        self.assertIn("  ci-gate:\n    if: ${{ always() }}", ci)
+        self.assertNotIn("continue-on-error", ci)
+        self.assertNotIn("exit 0", ci)
+        self.assertIn("critical-review.py?ref=$POLICY_BASE", ci)
+        self.assertIn('verify_ci_gate.py" --root . --base-timings .base-gate/.github/ci-timings.json', ci)
+
+    def test_main_guard_coalesces_and_runs_only_smoke_checks(self):
+        guard = (SCRIPTS.parent / "workflows/main-fast.yml").read_text()
+        self.assertIn("on:\n  push:\n    branches: [main]\n\npermissions:", guard)
+        self.assertIn("group: main-fast\n  cancel-in-progress: true", guard)
+        self.assertEqual(gate.workflow_timeouts(guard), ({"main-fast": 3}, []))
+        self.assertIn("check_syntax.py", guard)
+        self.assertIn("-p test_critical_review.py", guard)
+        self.assertNotIn("verify_ci_gate.py", guard)
+
+
 class PrFormatTests(unittest.TestCase):
     GOOD = "Refs #12\n\nWhat: Adds a check.\n\nWhy: Callers asked.\n\nTest: Ran the suite.\n\nChangelog: none\n"
 
