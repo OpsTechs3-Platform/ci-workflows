@@ -6,10 +6,19 @@ This repository ships reusable workflows and their Python tools; it builds no ar
 
 ## Hosted checks
 
-- **Tier 1, PR gate.** The required [`ci-gate`](.github/workflows/ci.yml) job runs on every pull request (`opened`, `synchronize`, `reopened`, `edited`). It compiles every tracked Python file, checks the PR title and body against the [PR template](.github/pull_request_template.md) with [`pr_format_check.py`](.github/scripts/pr_format_check.py), then runs every unit test through [`verify_ci_gate.py`](.github/scripts/verify_ci_gate.py). Every PR runs every check, so no input needs to force a full rerun.
+- **Tier 1, PR gate.** The required [`ci-gate`](.github/workflows/ci.yml) job runs on every pull request (`opened`, `synchronize`, `reopened`, `edited`, `ready_for_review`). It compiles every tracked Python file, checks the PR title and body against the [PR template](.github/pull_request_template.md) with [`pr_format_check.py`](.github/scripts/pr_format_check.py), then runs every unit test through [`verify_ci_gate.py`](.github/scripts/verify_ci_gate.py). Every PR runs every check, so no input needs to force a full rerun.
 - **Tier 2, main guard.** The same [`ci-gate`](.github/workflows/ci.yml) workflow runs on every push to `main`.
 - **Job limits.** Each job's `timeout-minutes` lives in its workflow file and is at most `max(3, ceil(p95 × 1.5))` minutes. The sample behind it is in [`.github/ci-timings.json`](.github/ci-timings.json): `ci-gate` p95 0.12 min over the 6 first-attempt `pull_request` runs of merged PRs (push runs are not part of the sample), so its limit is 3 minutes. A measurement older than 35 days fails `ci-gate`; refresh it from the latest first-attempt PR runs at least monthly. A limit only goes down. Raising one takes two PRs: first a reviewed re-measurement, then the limit change, because `ci-gate` caps every limit at the base commit's measurement.
-- **Critical paths.** Anything under `.github/`, the root Python tools and `labels.json` are critical (see [AGENTS.md](AGENTS.md#critical-paths)): one independent review at the exact head, then a green `ci-gate`.
+
+## Critical review
+
+For PRs, [ci-gate](.github/workflows/ci.yml) resolves the target branch tip and reads both the [checker](.github/critical-review.py) and [policy](.github/critical-paths.json) there before running PR code. A changed checker or policy since the tested merge base requires a fresh merge. A moving policy ref, incomplete file list or API error fails the check. The remaining checks run even when a verdict is missing.
+
+For [critical changes](AGENTS.md#critical-paths), the independent reviewer checks the full diff and confirms that all other required checks passed at the current head. Post a standalone line `VERDICT: GO <full head SHA>` or `VERDICT: NO_GO <full head SHA>` in a PR comment from a configured reviewer account. After a new verdict, rerun the failed job once to read it. The newest listed verdict decides. A malformed line or NO_GO blocks merging. Only the checker can carry an older GO forward, when every changed critical path has the same mode and blob at both revisions or is absent from both. Renames include the old path. Unlisted changes need no verdict.
+
+Workflow edits always require a manual check for an independent GO naming the exact current head before enabling auto-merge, because PRs supply their workflow YAML. The initial adoption branch on the pinned pre-policy commit uses this manual review alone. All merges still require green CI.
+
+On policy or checker pushes to main, [policy refresh](.github/workflows/policy-reeval.yml) requests a new CI run for each ready PR lacking current evidence. The dispatch checks the PR branch, head and both merge parents before running the same gate. Forks cannot be dispatched here. If refresh reports a failure, require a fresh PR run before merging.
 
 ## ci-gate enforcement
 
@@ -43,7 +52,7 @@ The suite is local stdlib unit tests that make no network calls; two tests read 
 
 | Rule | Reason | Review |
 |---|---|---|
-| Tier 3 full-suite schedule | Tier 1 and Tier 2 already run the whole suite (140 tests, about 5 s locally) on every PR and every push to `main`, so a schedule would check nothing more. | 2027-03-15 |
+| Tier 3 full-suite schedule | Tier 1 and Tier 2 already run the whole suite (about 5 s locally) on every PR and every push to `main`, so a schedule would check nothing more. | 2027-03-15 |
 | Git-native change detection | Selecting affected tests would save a few seconds per run; running every test on every PR is simpler and checks more. | 2027-03-15 |
 | Regression budgets, confirmation sampling and drift alerts | No file is near the 30 s ceiling (slowest about 4 s) and the suite is about 5 s, so per-PR timing comparison would measure runner noise. The ceiling is enforced on every run. | 2027-03-15 |
 
@@ -53,4 +62,3 @@ The suite is local stdlib unit tests that make no network calls; two tests read 
 |---|---|---|---|
 | `ci.yml` is not run from the base branch | `pull_request` runs the PR's own workflow file, so a PR can change how `ci-gate` calls the scripts. The scripts and timings also come from the base commit, and every change under `.github/` needs an independent review before merge. Closes when a base-only workflow runs the gate. | Repository lead | 2027-01-31 |
 | PR timing sample below 30 runs | `.github/ci-timings.json` holds 6 first-attempt PR runs, the only ones that exist. Re-measure when 30 exist. | Repository lead | 2027-01-15 |
-| No automated review verdict step | The independent review of critical changes is recorded by hand on the PR; `ci-gate` does not check it. | Repository lead | 2027-01-31 |

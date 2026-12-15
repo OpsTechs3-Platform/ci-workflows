@@ -22,7 +22,7 @@ Reusable GitHub Actions workflows and the stdlib Python tools they run: preset l
 
 No setup, build or dependencies: Python 3 standard library only.
 
-- Full gate as `ci-gate` runs it (discovers, runs and reconciles every test; see [Delivery](DELIVERY.md#ci-gate-enforcement)): `python3 -I -B .github/scripts/verify_ci_gate.py --root .`
+- Local test gate as `ci-gate` runs it (discovers, runs and reconciles every test; see [Delivery](DELIVERY.md#ci-gate-enforcement)): `python3 -I -B .github/scripts/verify_ci_gate.py --root .`
 - Full test suite: `python3 -I -B -m unittest discover -s tests/pr_policy -p "test_*.py"`
 - One test file: `python3 -I -B -m unittest discover -s tests/pr_policy -p test_hygiene.py`
 - PR format: `python3 -I -B .github/scripts/pr_format_check.py --title "<title>" --body-file <file>`
@@ -39,7 +39,7 @@ No setup, build or dependencies: Python 3 standard library only.
 
 ## Critical paths
 
-A change is critical when it touches anything under `.github/` (workflows, gate scripts, `ci-timings.json`, the PR template), the root Python tools or `labels.json` (they run as CI and release gates here or in caller repositories); when it deletes, skips or weakens a test; or when it makes previously private material public. A critical change gets one independent review at the exact head and merges only with that review and a green `ci-gate`. Any other change (for example docs, added tests or refactors) merges on a green `ci-gate` with no review.
+The [critical path policy](.github/critical-paths.json) lists the files that require one independent review, including the tests of the merge gates. Deleting, skipping or weakening tests and making previously private material public also require review. Never publish private material without authorization. Follow the [verdict procedure](DELIVERY.md#critical-review) before merging. Other changes merge on a green `ci-gate` without review.
 
 ## Data safety and privacy
 

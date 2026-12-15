@@ -1,0 +1,14 @@
+{
+  "reviewerAccountIds": [
+    357558349
+  ],
+  "classes": {
+    "repo-settings-branch-protection-and-release-gates": [
+      ".github/**",
+      ".gitattributes",
+      "*.py",
+      "labels.json",
+      "tests/**"
+    ]
+  }
+}
